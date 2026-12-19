@@ -91,6 +91,13 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
 
     private void Tick(ServantReading state, long until)
     {
+        // 首次重击的增契可能晚于 150ms。补普攻期间保留原基准，重试前再核对。
+        if (_retry && Phase is (ServantPhase.RetryNormals or ServantPhase.Collect) && Gained(state))
+        {
+            FinishCollection();
+            return;
+        }
+
         switch (Phase)
         {
             case ServantPhase.Opening:
@@ -118,6 +125,11 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
                 {
                     _skillReason = ServantSkillReason.SearchLoss;
                     Request(ServantCheckpoint.SearchLoss, ServantPhase.Skill);
+                }
+                else if (state.ChangedAt > _baseline.ChangedAt && !state.ChangedSince(_baseline))
+                {
+                    // 封顶区已确认边线移动，停止索敌并继续普攻，不据此放 E。
+                    Main();
                 }
                 else
                 {
@@ -205,11 +217,7 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
 
             case ServantPhase.ObserveCollect:
                 if (state.At < _observeAfter) { io.Wait(10); return; }
-                if (Gained(state) || _retry)
-                {
-                    Pending = false;
-                    Main();
-                }
+                if (Gained(state) || _retry) FinishCollection();
                 else
                 {
                     _retry = true;
@@ -298,6 +306,12 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
         io.Read(true);
     }
 
+    private void FinishCollection()
+    {
+        _retry = Pending = false;
+        Main();
+    }
+
     private bool Charge(long until)
     {
         _baseline = io.Read(true);
@@ -311,6 +325,11 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
         Phase = next;
     }
 
+    private static bool HasActivity(ServantReading state, ServantReading baseline) =>
+        state.ChangedAt > baseline.ChangedAt || state.ChangedSince(baseline);
+
+    private bool StallCleared(ServantReading state) => state.Bond == null || HasActivity(state, _beforeCheck);
+
     // 只允许紧跟 attack 的 TXT check 消费一次。真正的结束判定仍由 BGI 执行。
     public bool PrepareCheck()
     {
@@ -318,7 +337,7 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
         Checkpoint = ServantCheckpoint.None;
         if (reason is ServantCheckpoint.None or ServantCheckpoint.Return || io.Interrupted || io.Returning)
             return false;
-        if (reason == ServantCheckpoint.Stalled && io.Read().ChangedSince(_beforeCheck))
+        if (reason == ServantCheckpoint.Stalled && StallCleared(io.Read()))
         {
             Main();
             return false;
@@ -329,7 +348,7 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
         {
             var state = io.Read();
             if (Rescue(state)) return false;
-            if (reason == ServantCheckpoint.Stalled && (state.Bond == null || state.ChangedSince(_beforeCheck)))
+            if (reason == ServantCheckpoint.Stalled && StallCleared(state))
             {
                 Main();
                 return false;
@@ -381,7 +400,7 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
         {
             if (io.Interrupted || io.Returning || io.Now >= until) return true;
             var current = io.Read();
-            return Rescue(current) || (search && current.Bond.HasValue && current.ChangedSince(_baseline));
+            return Rescue(current) || (search && current.Bond.HasValue && HasActivity(current, _baseline));
         }
     }
 

@@ -294,6 +294,90 @@ public class ServantCombatTests
         Assert.False(f.Combat.Pending);
     }
 
+    [Theory]
+    [InlineData(3100)] // 补第一次普攻时确认
+    [InlineData(3600)] // 补第二次普攻时确认
+    public void LateCollectionDuringNormalsCancelsSecondCharge(int hitAt)
+    {
+        var f = new Fight();
+        f.State = f.State with { E = SkillCdState.Ready };
+        f.Update = x =>
+        {
+            if (x.Now == 1600) x.Gain();
+            if (x.Now == 1850) x.State = x.State with { E = SkillCdState.Cooldown };
+            if (x.Now == hitAt) x.Gain(200);
+        };
+        f.Run(4450);
+        Assert.Single(f.Actions, a => a == "C");
+        Assert.False(f.Combat.Pending);
+        Assert.Equal(ServantPhase.Main, f.Combat.Phase);
+    }
+
+    [Fact]
+    public void ContinuingHitsAfterCollectionStayInNormalLoopAcrossPercentCap()
+    {
+        var f = new Fight(400, ServantScript.DefaultSearch);
+        var tracker = new ServantTracker();
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        using var hud = new Mat(image, new Rect(800, 1000, 320, 20));
+        var color = new Scalar(128, 133, 249);
+        f.Update = x =>
+        {
+            if (x.Now % 20 != 0) return;
+            // 首次收契结果在补普攻期间到达，之后模拟持续命中，直到退出百分比封顶区。
+            var width = x.Now switch
+            {
+                < 1600 => 0, < 3000 => 28, < 4000 => 267, < 4700 => 245,
+                < 5400 => 228, < 6100 => 211, < 6800 => 195, _ => 180
+            };
+            hud.SetTo(Scalar.Black);
+            if (width > 0)
+            {
+                image.Rectangle(new Rect(1110 - width, 1000, width, 4), color, -1);
+                image.Rectangle(new Rect(1110 - width, 1017, width, 3), color, -1);
+            }
+            var bond = ServantBondDetector.Read(image, out var fullWidth)!.Value;
+            var e = x.Now < 1860 ? SkillCdState.Ready : SkillCdState.Cooldown;
+            tracker.Observe(x.Now, bond, false, e, null, false, fullWidth: fullWidth);
+            x.State = tracker.Read(x.Now);
+        };
+        f.Run(7600);
+        Assert.Equal(ServantCheckpoint.Duration, f.Combat.Checkpoint);
+        Assert.Equal(ServantPhase.Main, f.Combat.Phase);
+        Assert.Single(f.Actions, a => a == "E");
+        Assert.Single(f.Actions, a => a == "C");
+        Assert.False(f.Combat.Pending);
+    }
+
+    [Fact]
+    public void SaturatedBarMovementDuringCheckKeepsNormalAttacks()
+    {
+        var f = new Fight(400);
+        f.Miss();
+        f.State = f.State with { Bond = 200, E = SkillCdState.Cooldown };
+        f.Run();
+        Assert.Equal(ServantCheckpoint.Stalled, f.Combat.Checkpoint);
+        // 封顶区的宽度变化只更新时间，不生成可用于放 E 的增减计数。
+        f.Update = x => x.State = x.State with { ChangedAt = x.Now };
+        Assert.False(f.Combat.PrepareCheck());
+        Assert.Equal(ServantPhase.Main, f.Combat.Phase);
+    }
+
+    [Fact]
+    public void SaturatedBarMovementStopsSearchWithoutCastingSkill()
+    {
+        var f = new Fight(search: ServantScript.DefaultSearch);
+        f.State = f.State with { Bond = 200, E = SkillCdState.Cooldown };
+        f.Update = x =>
+        {
+            if (x.Now == 1800) x.State = x.State with { ChangedAt = x.Now };
+        };
+        f.Run(3000);
+        Assert.Equal(ServantPhase.Main, f.Combat.Phase);
+        Assert.DoesNotContain("C", f.Actions);
+        Assert.DoesNotContain("E", f.Actions);
+    }
+
     [Fact]
     public void SkillRequiresReadyTransitionOrCooldownReset()
     {

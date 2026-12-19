@@ -30,6 +30,44 @@ public class ServantDetectionTests
     }
 
     [Fact]
+    public void AttacksAbovePercentCapRefreshActivityWithoutGrantingSkillHits()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        using var hud = new Mat(image, new Rect(800, 1000, 320, 20));
+        var tracker = new ServantTracker();
+        ServantReading Sample(int at, int top, int bottom)
+        {
+            hud.SetTo(Scalar.Black);
+            var color = new Scalar(128, 133, 249);
+            image.Rectangle(new Rect(1110 - top, 1000, top, 4), color, -1);
+            image.Rectangle(new Rect(1110 - bottom, 1017, bottom, 3), color, -1);
+            var percent = ServantBondDetector.Read(image, out var width)!.Value;
+            Assert.Equal(200, percent);
+            tracker.Observe(at, percent, false, SkillCdState.Cooldown, null, false, fullWidth: width);
+            return tracker.Read(at);
+        }
+
+        // 收契后约 267px，连续两次普攻后约 245px、228px。三者均已封顶。
+        Sample(0, 267, 267);
+        var start = Sample(40, 267, 267);
+        Assert.Equal(start.ChangedAt, Sample(80, 246, 242).ChangedAt);
+        Assert.Equal(120, Sample(120, 245, 243).ChangedAt);
+        Assert.Equal(120, Sample(160, 228, 225).ChangedAt);
+        var end = Sample(200, 228, 227);
+        Assert.Equal(200, end.ChangedAt);
+        Assert.False(end.ChangedSince(start));
+        Assert.Equal(start.LastLargeGain, end.LastLargeGain);
+
+        // 边缘抖动、只遮住一侧、单帧闪烁都不该推迟真正的停滞判断。
+        Sample(240, 226, 226);
+        Sample(280, 226, 226);
+        Sample(320, 245, 228);
+        Sample(360, 245, 228);
+        Sample(400, 267, 267);
+        Assert.Equal(end.ChangedAt, Sample(440, 228, 228).ChangedAt);
+    }
+
+    [Fact]
     public void SinglePixelAboveBarCannotSimulateWeaponGainWhenItDisappears()
     {
         using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);

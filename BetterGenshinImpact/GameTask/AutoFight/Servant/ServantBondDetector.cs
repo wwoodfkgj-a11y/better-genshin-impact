@@ -19,13 +19,16 @@ internal static class ServantBondDetector
             Math.Abs(Left - other.Left) <= 1 && Math.Abs(Right - other.Right) <= 1;
     }
 
-    public static double? Read(Mat image)
+    public static double? Read(Mat image) => Read(image, out _);
+
+    public static double? Read(Mat image, out int? fullWidth)
     {
+        fullWidth = null;
         if (image.Width < 1120 || image.Height < 1020) return null;
         using var crop = new Mat(image, new Rect(800, 1000, Width, Height));
         using var rgb = new Mat();
         Cv2.CvtColor(crop, rgb, ColorConversionCodes.BGR2RGB);
-        if (TryReadOutline(rgb.AsSpan<Vec3b>(), out var percent)) return percent;
+        if (TryReadOutline(rgb.AsSpan<Vec3b>(), out var percent, out fullWidth)) return percent;
 
         // 单边可见时仍使用原有严格色域，不对整块画面放宽取色。
         using var mask = new Mat();
@@ -33,13 +36,14 @@ internal static class ServantBondDetector
         return Measure(mask.AsSpan<byte>());
     }
 
-    private static bool TryReadOutline(ReadOnlySpan<Vec3b> rgb, out double? percent)
+    private static bool TryReadOutline(ReadOnlySpan<Vec3b> rgb, out double? percent, out int? fullWidth)
     {
         // 1080p 血条上下各有一条粉色边线，平直段右端约为 x=1110。
         // 边线受光效或压缩影响时可相互补齐，中间的红血、数字不参与测宽。
         const int right = 1110 - 800;
         const int maxGap = 4;
         percent = null;
+        fullWidth = null;
         int upperLeft = right, lowerLeft = right, paired = 0, gap = 0, middle = 0;
         var split = false;
         for (var x = right - 1; x >= 0; x--)
@@ -76,6 +80,9 @@ internal static class ServantBondDetector
         if (split || paired < MinWidth || paired * 3 < span * 2 || middle * 3 > paired ||
             (right - Math.Max(upperLeft, lowerLeft) < FullWidth && Math.Abs(upperLeft - lowerLeft) > 1)) return true;
         percent = Math.Min(200, span * 200d / FullWidth);
+        // 百分比已封顶时，实体边线仍能随普攻缩短。仅在上下边线一致时提供宽度。
+        if (right - Math.Max(upperLeft, lowerLeft) >= FullWidth &&
+            Math.Abs(upperLeft - lowerLeft) <= maxGap) fullWidth = span;
         return true;
     }
 

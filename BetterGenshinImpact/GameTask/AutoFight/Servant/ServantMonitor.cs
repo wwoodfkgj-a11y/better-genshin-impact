@@ -105,7 +105,7 @@ internal sealed class ServantMonitor(Avatar avatar)
             return;
         }
 
-        var bond = ServantBondDetector.Read(image.SrcMat);
+        var bond = ServantBondDetector.Read(image.SrcMat, out var fullWidth);
         var red = CombatHealthDetector.IsRedBlood(image);
         if (bond == null || (bond == 0 && !red && !CombatHealthDetector.IsGreenBlood(image)))
         {
@@ -139,7 +139,7 @@ internal sealed class ServantMonitor(Avatar avatar)
             if (generation != _generation || AutoFightTask.IsReturningToFightPoint) return;
             _otherAvatar = false;
             _tracker.Observe(now, bond.Value, red, _skill, _seconds,
-                _burst == BurstReadyState.Ready, _burst != BurstReadyState.Unknown);
+                _burst == BurstReadyState.Ready, _burst != BurstReadyState.Unknown, fullWidth);
         }
     }
 }

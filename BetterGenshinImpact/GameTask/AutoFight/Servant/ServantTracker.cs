@@ -28,9 +28,10 @@ internal sealed class ServantTracker
     private long _trackStart;
     private long? _redSince;
     private int _candidate;
+    private int? _fullWidth, _widthCandidate;
     private double? _first;
     private bool _visible;
-    public bool Confirming => _candidate != 0 || _first.HasValue;
+    public bool Confirming => _candidate != 0 || _first.HasValue || _widthCandidate.HasValue;
 
     public bool NewFrame(long? frame)
     {
@@ -46,6 +47,7 @@ internal sealed class ServantTracker
     {
         _visible = false;
         _candidate = 0;
+        _widthCandidate = null;
         _first = null;
         _redSince = null;
     }
@@ -53,6 +55,7 @@ internal sealed class ServantTracker
     public void Reset()
     {
         Hide();
+        _fullWidth = null;
         _value = ServantReading.Unknown;
     }
 
@@ -60,10 +63,12 @@ internal sealed class ServantTracker
     {
         _trackStart = now;
         _candidate = 0;
+        _widthCandidate = null;
         return Read(now);
     }
 
-    public void Observe(long now, double bond, bool red, SkillCdState e, double? seconds, bool qReady, bool qKnown = true)
+    public void Observe(long now, double bond, bool red, SkillCdState e, double? seconds, bool qReady,
+        bool qKnown = true, int? fullWidth = null)
     {
         // now 是后台取帧开始时间，图标分类和 OCR 可能跨过动作起点。
         if (now < _trackStart) return;
@@ -102,6 +107,29 @@ internal sealed class ServantTracker
             }
             else _candidate = direction;
         }
+        // 宽度只用于判断普攻是否停滞，不作为放 E 或武器特效的证据。
+        if (next.Bond != 200) _fullWidth = null;
+        if (next.Bond == 200 && bond == 200 && fullWidth is int width)
+        {
+            if (FullBarMoved(width)) next = next with { ChangedAt = now };
+        }
+        else _widthCandidate = null;
         _value = next;
+    }
+
+    private bool FullBarMoved(int width)
+    {
+        // 满契边缘会抖动几像素。连续两帧在同一新位置才刷新停滞计时。
+        _fullWidth ??= width;
+        var previous = _widthCandidate;
+        _widthCandidate = null;
+        if (Math.Abs(width - _fullWidth.Value) < 6) return false;
+        if (previous is int candidate && Math.Abs(width - candidate) <= 3)
+        {
+            _fullWidth = width;
+            return true;
+        }
+        _widthCandidate = width;
+        return false;
     }
 }
