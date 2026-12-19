@@ -177,8 +177,12 @@ public class AutoFightParam : BaseTaskParam
         ApplyConfig(TaskContext.Instance().Config.AutoFightConfig);
     }
 
+    // 使用任务所属配置，在每场战斗开始时读取仆人特化设置。
+    internal AutoFightConfig ServantConfig { get; private set; } = null!;
+
     private void ApplyConfig(AutoFightConfig autoFightConfig)
     {
+        ServantConfig = autoFightConfig;
         Timeout = autoFightConfig.Timeout;
         FightFinishDetectEnabled = autoFightConfig.FightFinishDetectEnabled;
         PickDropsAfterFightEnabled = autoFightConfig.PickDropsAfterFightEnabled;

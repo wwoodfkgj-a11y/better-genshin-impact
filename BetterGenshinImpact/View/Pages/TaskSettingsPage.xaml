@@ -1577,6 +1577,9 @@
                                              Margin="0,0,12,0"
                                              IsChecked="{Binding Config.AutoFightConfig.ArlecchinoAutoEnabled, Mode=TwoWay}" />
                         </Grid>
+
+                        <local:ServantSettings xmlns:local="clr-namespace:BetterGenshinImpact.View.Controls"
+                                                DataContext="{Binding Config.AutoFightConfig}" />
                         
                         <Grid Margin="0,12,0,0">
                             <Grid.ColumnDefinitions>

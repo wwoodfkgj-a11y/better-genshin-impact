@@ -3,6 +3,7 @@ using BetterGenshinImpact.Core.Simulator;
 using BetterGenshinImpact.Core.Simulator.Extensions;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.GameTask.AutoFight.Script;
+using BetterGenshinImpact.GameTask.AutoFight.Servant;
 using BetterGenshinImpact.GameTask.Model.Area;
 using Microsoft.Extensions.Logging;
 using System;
@@ -790,8 +791,12 @@ public class AutoFightTask : ISoloTask
         var canBeSkippedAvatarNames = combatScenes.UpdateActionSchedulerByCd(_taskParam.ActionSchedulerByCd)
             .Where(s => commandAvatarNames.Contains(s)).WhereNotNull().ToList();
         
-        //所有角色是否都可被跳过
-        var allCanBeSkipped = commandAvatarNames.All(a => canBeSkippedAvatarNames.Contains(a));
+        using var servant = ServantFight.Create(_taskParam, combatScenes, combatCommands, cts2.Token,
+            () => _skipFlag || timeoutStopwatch.Elapsed > fightTimeout);
+        var servantRedOnly = _taskParam.ServantConfig.ServantRedOnly;
+
+        // 仆人普攻不随 E 冷却跳过。
+        var allCanBeSkipped = servant == null && commandAvatarNames.All(a => canBeSkippedAvatarNames.Contains(a));
         
         var delayTime = _finishDetectConfig.DelayTime;
         var detectDelayTime = (_taskParam.FinishDetectConfig.EndModel&& _taskParam.FinishDetectConfig.RotateFindEnemyEnabled) || _taskParam.FinishDetectConfig.PaimonEndModel ? _finishDetectConfig.FastCheckDelay : _finishDetectConfig.DetectDelayTime;
@@ -996,7 +1001,7 @@ public class AutoFightTask : ISoloTask
                 {
                     // 通用版循环：距离触发 + 时间触发并存
                     var rotateFindEnemyEnabled = _taskParam.FinishDetectConfig.RotateFindEnemyEnabled;
-                    var timeTriggerEnabled = _taskParam.FinishDetectConfig.ReturnToFightPointTimeTriggerEnabled;
+                    var timeTriggerEnabled = servant == null && _taskParam.FinishDetectConfig.ReturnToFightPointTimeTriggerEnabled;
                     var intervalMs = _taskParam.FinishDetectConfig.ReturnToFightPointIntervalMs;
                     var triggerDistance = _taskParam.FinishDetectConfig.ReturnToFightPointTriggerDistance;
                     var stopDistance = _taskParam.FinishDetectConfig.ReturnToFightPointStopDistance;
@@ -1017,7 +1022,7 @@ public class AutoFightTask : ISoloTask
                         _returnLoopCts = CancellationTokenSource.CreateLinkedTokenSource(cts2.Token);
                         _generalReturnLoopTask = Task.Run(() => GeneralReturnToFightPointLoopAsync(
                             _returnLoopCts.Token, intervalMs, triggerDistance, stopDistance,
-                            timeTriggerEnabled, timeTriggerSeconds, rotateFindEnemyEnabled), _returnLoopCts.Token);
+                            timeTriggerEnabled, timeTriggerSeconds, rotateFindEnemyEnabled, servant), _returnLoopCts.Token);
                     }
                     else
                     {
@@ -1432,6 +1437,28 @@ public class AutoFightTask : ISoloTask
                         
                         #endregion
                         
+                        // 仅接管 TXT 中相邻的仆人 attack(秒),check。跳过外层寻敌、异步检查和轮末补检。
+                        if (servant != null && avatar != null)
+                        {
+                            if (i + 1 < combatCommands.Count && ServantFight.IsCheck(combatCommands[i + 1], command))
+                            {
+                                servant.Attack(command);
+                                lastFightName = command.Name;
+                                continue;
+                            }
+                            if (ServantFight.IsCheck(command, lastCommand))
+                            {
+                                if (servant.PrepareCheck() && await CheckFightFinish(0, detectDelayTime, cts2.Token, avatar))
+                                {
+                                    fightEndFlag = FightEndTotoly = true;
+                                    break;
+                                }
+                                if (i == combatCommands.Count - 1 || command.Name != combatCommands[i + 1].Name)
+                                    countFight++;
+                                continue;
+                            }
+                        }
+
                         #region 初始寻敌处理
 
                         if ( _finishDetectConfig.RotateFindEnemyEnabled && i == 0 && _taskParam.IsFirstCheck)
@@ -1592,7 +1619,9 @@ public class AutoFightTask : ISoloTask
                         //如果当前角色是玛薇卡，检测是否为摩托状态，如果是摩托状态且动作不是重击，则等待摩托状态结束，摩托状态结束后继续执行动作
                         //（玛薇卡战斗域特化 → AvatarCombatSpecialization：Task.Run/锁/检测一并收拢）
                         AvatarCombatSpecialization.CheckMotorcycleStateInBackground(avatar, command.Args, _taskParam.MavuikaMotorcycleCheckEnabled);
-                        if (emilieTxtSkillOnceEnabled && avatar.Name == "艾梅莉埃" && command.Method == Method.Skill)
+                        if (servantRedOnly && ServantFight.IsExplicitBurst(command))
+                            ServantFight.ExecuteRedOnly(command, combatScenes, lastCommand);
+                        else if (emilieTxtSkillOnceEnabled && avatar.Name == "艾梅莉埃" && command.Method == Method.Skill)
                         {
                             if (!emilieTxtSkillConfirmed && command.ResolveAvatar(combatScenes, lastCommand) is { } emilie &&
                                 emilie.TryUseEmilieTxtSkill(command.Args?.Contains("hold") == true, ref emilieTxtSkillFirstCheckPending))
@@ -3809,7 +3838,8 @@ public class AutoFightTask : ISoloTask
         double stopDistance,
         bool timeTriggerEnabled,
         int timeTriggerSeconds,
-        bool rotateFindEnemyEnabled)
+        bool rotateFindEnemyEnabled,
+        ServantFight? servant)
     {
         const int distanceTolerance = 2;  // 触发 / 停止判定连续命中次数容差，过滤位置识别瞬时误差
         var lastReturnAt = DateTime.MinValue;
@@ -3998,6 +4028,7 @@ public class AutoFightTask : ISoloTask
                     AutoFightTask.EnterReturnToFightPoint();
                     try
                     {
+                        servant?.BeforeReturn();
                         // 每轮新建 PathExecutor，传入 linked CTS Token 以便 FightEndTotoly 时立即打断
                         var movePathExecutor = new PathExecutor(moveCts.Token) { ReturnPositionScope = returnPosition };
                         await movePathExecutor.MoveTo(fightWaypoint,

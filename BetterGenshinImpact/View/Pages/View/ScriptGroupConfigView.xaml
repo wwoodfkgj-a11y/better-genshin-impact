@@ -2417,6 +2417,9 @@
                                                  Margin="0,0,12,0"
                                                  IsChecked="{Binding PathingConfig.AutoFightConfig.ArlecchinoAutoEnabled, Mode=TwoWay}" />
                             </Grid>
+
+                            <local:ServantSettings xmlns:local="clr-namespace:BetterGenshinImpact.View.Controls"
+                                                    DataContext="{Binding PathingConfig.AutoFightConfig}" />
                             
                             <Grid Margin="0,12,0,0">
                                 <Grid.ColumnDefinitions>
