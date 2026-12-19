@@ -13,12 +13,13 @@ internal interface IServantCombatIO
     ServantReading Read(bool trackFromHere = false);
     void ResetBaseline();
     void Key(ServantKey key, bool down);
-    void Skill();
+    void Skill(ServantSkillReason reason, double? baseline, double? current);
     void Burst();
     void Wait(int ms);
 }
 
 internal enum ServantCheckpoint { None, Duration, Miss, SearchLoss, ProbeMiss, Stalled, BurstMiss, Return }
+internal enum ServantSkillReason { SearchGain, SearchLoss, ProbeGain, ProbeLoss, BurstGain, Rescue }
 internal enum ServantPhase
 {
     Opening, Search, ObserveSearch, MissNormals, Main, Probe, ProbeNormals,
@@ -34,6 +35,7 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
 {
     private readonly HashSet<ServantKey> _held = [];
     private ServantReading _baseline, _beforeSkill, _beforeCheck;
+    private ServantSkillReason _skillReason;
     private int _remaining = 3;
     private long _mainSince, _observeAfter;
     private long _skillAt = -10000, _burstAt = -10000, _checkedAt = -10000;
@@ -111,9 +113,12 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
                 break;
 
             case ServantPhase.ObserveSearch:
-                if (Gained(state)) Phase = ServantPhase.Skill;
-                else if (state.Losses > _baseline.Losses)
+                if (Gained(state)) QueueSkill(ServantSkillReason.SearchGain);
+                else if (state.LostSince(_baseline))
+                {
+                    _skillReason = ServantSkillReason.SearchLoss;
                     Request(ServantCheckpoint.SearchLoss, ServantPhase.Skill);
+                }
                 else
                 {
                     _remaining = 2;
@@ -144,17 +149,26 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
                 break;
 
             case ServantPhase.ProbeNormals:
-                if (Gained(state) || (_remaining == 0 && state.Losses > _baseline.Losses))
-                    Phase = ServantPhase.Skill;
+                if (Gained(state))
+                    QueueSkill(ServantSkillReason.ProbeGain);
+                else if (_remaining == 0 && state.LostSince(_baseline))
+                    QueueSkill(ServantSkillReason.ProbeLoss);
                 else if (_remaining == 0)
                     Request(ServantCheckpoint.ProbeMiss, ServantPhase.Search);
                 else if (Play(options.Normal, until)) _remaining--;
                 break;
 
             case ServantPhase.Skill:
+                // TXT check、切人和短暂的 HUD 遮挡都可能让原有命中证据失效。
+                if (!StillHasHit(state))
+                {
+                    _collectAfterSkill = false;
+                    Phase = ServantPhase.Search;
+                    return;
+                }
                 _beforeSkill = state;
                 _skillConfirmed = false;
-                io.Skill();
+                io.Skill(_skillReason, _saving ? null : _baseline.Bond, state.Bond);
                 _skillAt = io.Now;
                 _lastHeavy = true;
                 Phase = ServantPhase.ConfirmSkill;
@@ -230,7 +244,7 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
                 if (Gained(state))
                 {
                     _collectAfterSkill = true;
-                    Phase = ServantPhase.Skill;
+                    QueueSkill(ServantSkillReason.BurstGain);
                 }
                 else if (_weaponAt == null || io.Now - _weaponAt > 14000)
                     Phase = ServantPhase.Search;
@@ -252,13 +266,27 @@ internal sealed class ServantCombat(IServantCombatIO io, ServantOptions options)
         Release();
         _collectAfterSkill = false;
         _saving = state.E == SkillCdState.Ready && io.Now - _skillAt >= 900;
-        Phase = _saving ? ServantPhase.Skill : ServantPhase.Burst;
+        if (_saving) QueueSkill(ServantSkillReason.Rescue);
+        else Phase = ServantPhase.Burst;
         return true;
     }
 
+    private void QueueSkill(ServantSkillReason reason)
+    {
+        _skillReason = reason;
+        Phase = ServantPhase.Skill;
+    }
+
+    private bool StillHasHit(ServantReading state) => _skillReason switch
+    {
+        ServantSkillReason.Rescue => true,
+        ServantSkillReason.SearchLoss or ServantSkillReason.ProbeLoss => state.LostSince(_baseline),
+        _ => state.GainedSince(_baseline)
+    };
+
     private bool Gained(ServantReading current)
     {
-        if (current.Gains <= _baseline.Gains) return false;
+        if (!current.GainedSince(_baseline)) return false;
         if (current.LastLargeGain > _baseline.LastLargeGain) _weaponAt = current.LastLargeGain;
         return true;
     }

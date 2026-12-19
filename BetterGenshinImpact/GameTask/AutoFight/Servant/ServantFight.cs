@@ -109,7 +109,22 @@ internal sealed class ServantFight : IServantCombatIO, IDisposable
     public ServantReading Read(bool trackFromHere = false) => _monitor.Read(trackFromHere);
     public void ResetBaseline() => _monitor.Reset();
     public void Wait(int ms) => TaskControl.Sleep(ms, _stop.Token);
-    public void Skill() => InputHub.Foreground.SimulateAction(GIActions.ElementalSkill);
+    public void Skill(ServantSkillReason reason, double? baseline, double? current)
+    {
+        var trigger = reason switch
+        {
+            ServantSkillReason.SearchGain => "索敌增契",
+            ServantSkillReason.SearchLoss => "索敌减契后检查续接",
+            ServantSkillReason.ProbeGain => "战技就绪探测增契",
+            ServantSkillReason.ProbeLoss => "战技就绪探测补普攻后减契",
+            ServantSkillReason.BurstGain => "Q 后重击增契",
+            ServantSkillReason.Rescue => "红血保命",
+            _ => throw new ArgumentOutOfRangeException(nameof(reason))
+        };
+        InputHub.Foreground.SimulateAction(GIActions.ElementalSkill);
+        TaskControl.Logger.LogInformation("仆人特化：{Reason}，已按 E，契量基准 {Baseline:F1}% → 当前 {Current:F1}%",
+            trigger, baseline, current);
+    }
     public void Burst() => InputHub.Foreground.SimulateAction(GIActions.ElementalBurst);
 
     public void Key(ServantKey key, bool down)

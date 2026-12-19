@@ -1,5 +1,6 @@
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.GameTask.AutoFight.Servant;
+using OpenCvSharp;
 using Xunit;
 
 namespace Servant.Targeted;
@@ -16,6 +17,7 @@ public class ServantCombatTests
         public bool FastSampling { get; set; }
         public ServantReading State = ServantReading.Unknown with { Bond = 0, QKnown = true };
         public readonly List<string> Actions = [];
+        public ServantSkillReason? SkillReason { get; private set; }
         public readonly HashSet<ServantKey> Held = [];
         public Action<Fight>? Update;
         public int Resets;
@@ -37,7 +39,11 @@ public class ServantCombatTests
             }
             else if (down) Actions.Add(key.ToString());
         }
-        public void Skill() => Actions.Add("E");
+        public void Skill(ServantSkillReason reason, double? baseline, double? current)
+        {
+            SkillReason = reason;
+            Actions.Add("E");
+        }
         public void Burst() => Actions.Add("Q");
         public void Wait(int ms)
         {
@@ -111,6 +117,7 @@ public class ServantCombatTests
             f.Run(100);
         }
         Assert.Equal(new[] { "W", "W", "W", "D", "E" }, f.Actions);
+        Assert.Equal(gain ? ServantSkillReason.SearchGain : ServantSkillReason.SearchLoss, f.SkillReason);
     }
 
     [Theory]
@@ -138,6 +145,122 @@ public class ServantCombatTests
             Assert.Equal(ServantCheckpoint.ProbeMiss, f.Combat.Checkpoint);
             Assert.Equal(ServantPhase.Search, f.Combat.Phase);
         }
+        else Assert.Equal(signal == "loss" ? ServantSkillReason.ProbeLoss : ServantSkillReason.ProbeGain, f.SkillReason);
+    }
+
+    [Theory]
+    [InlineData(0, 0, null)]
+    [InlineData(88, 88, null)]
+    [InlineData(0, 28, "ProbeGain")]
+    [InlineData(88, 80, "ProbeLoss")]
+    public void ProbeIgnoresBurningGrassButKeepsRealHits(int before, int after, string? expected)
+    {
+        var f = new Fight();
+        f.Miss();
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        using var hud = new Mat(image, new Rect(800, 1000, 320, 20));
+        var color = new Scalar(135, 130, 252);
+        var tracker = new ServantTracker();
+        var start = f.Now;
+        void Sample(int width, bool fire)
+        {
+            hud.SetTo(Scalar.Black);
+            if (width > 0) image.Rectangle(new Rect(1110 - width, 1002, width, 3), color, -1);
+            if (fire) image.Rectangle(new Rect(836, 1013, 32, 5), color, -1);
+            var bond = ServantBondDetector.Read(image);
+            if (bond.HasValue) tracker.Observe(f.Now, bond.Value, false, SkillCdState.Ready, null, false);
+            else tracker.Hide();
+            f.State = tracker.Read(f.Now);
+        }
+        f.Update = x =>
+        {
+            var elapsed = x.Now - start;
+            if (elapsed % 20 != 0) return;
+            // 重击结束前仅一帧增契。真实减契在补普攻期间发生，火光随后消失。
+            var hitAt = after < before ? 1580 : 1420;
+            Sample(elapsed < hitAt ? before : after, elapsed is >= 1420 and < 1680);
+        };
+        f.Run(2100);
+        Assert.Equal(expected, f.SkillReason?.ToString());
+        if (expected == null) Assert.Equal(ServantCheckpoint.ProbeMiss, f.Combat.Checkpoint);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FireAppearingOrDisappearingDoesNotInterruptSearch(bool litAtStart)
+    {
+        var f = new Fight();
+        var tracker = new ServantTracker();
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        var color = new Scalar(135, 130, 252);
+        image.Rectangle(new Rect(1022, 1002, 88, 3), color, -1);
+        var clean = ServantBondDetector.Read(image)!.Value;
+        image.Rectangle(new Rect(1050, 1011, 9, 9), color, -1);
+        var lit = ServantBondDetector.Read(image)!.Value;
+        f.Update = x =>
+        {
+            if (x.Now % 20 != 0) return;
+            var fire = x.Now < 1600 ? litAtStart : !litAtStart;
+            tracker.Observe(x.Now, fire ? lit : clean, false, SkillCdState.Ready, null, false);
+            x.State = tracker.Read(x.Now);
+        };
+        f.Run(2200);
+        Assert.Equal(ServantCheckpoint.Miss, f.Combat.Checkpoint);
+        Assert.Equal("WWWDC", string.Concat(f.Actions));
+    }
+
+    [Theory]
+    [InlineData(20)]
+    [InlineData(20.5)]
+    public void ReboundToProbeBaselineIsNotAnIncrease(double recovered)
+    {
+        var f = new Fight();
+        f.Miss();
+        f.State = f.State with { E = SkillCdState.Ready, Bond = 20 };
+        var start = f.Now;
+        f.Update = x =>
+        {
+            if (x.Now == start + 1150) x.Lose();
+            if (x.Now == start + 1370) x.Gain(recovered);
+        };
+        f.Run(2200);
+        Assert.DoesNotContain("E", f.Actions);
+        Assert.Equal("WWCW", string.Concat(f.Actions));
+        Assert.Equal(ServantCheckpoint.ProbeMiss, f.Combat.Checkpoint);
+    }
+
+    [Fact]
+    public void SearchLossWhichDisappearsDuringCheckCannotCastSkill()
+    {
+        var f = new Fight(400);
+        f.State = f.State with { Bond = 40 };
+        f.Update = x =>
+        {
+            if (x.Now == 1600) x.Lose();
+            if (x.Now == 1700) x.Gain(40);
+        };
+        f.Run();
+        Assert.Equal(ServantCheckpoint.SearchLoss, f.Combat.Checkpoint);
+        Assert.True(f.Combat.PrepareCheck());
+        f.Actions.Clear();
+        f.Run(100);
+        Assert.Equal("D", Assert.Single(f.Actions));
+    }
+
+    [Fact]
+    public void BurstProbeWithOnlyTransientGainCannotCastSkill()
+    {
+        var f = new Fight();
+        f.State = f.State with { Red = true, QReady = true, Bond = 10 };
+        f.Update = x =>
+        {
+            x.State = x.State with { Red = false, QReady = false, E = SkillCdState.Ready };
+            if (x.Now == 2200) x.Gain(35);
+            if (x.Now == 2400) x.Lose();
+        };
+        f.Run(2900);
+        Assert.Equal("QCD", string.Concat(f.Actions));
     }
 
     [Fact]
@@ -197,6 +320,7 @@ public class ServantCombatTests
         };
         f.Run(q ? 2300 : 1600);
         Assert.Equal(expected, string.Concat(f.Actions.Where(a => a != "D")));
+        if (ready && q) Assert.Equal(ServantSkillReason.Rescue, f.SkillReason);
     }
 
     [Theory]
@@ -252,6 +376,7 @@ public class ServantCombatTests
         };
         f.Run(3870);
         Assert.Equal("QCEC", string.Concat(f.Actions));
+        Assert.Equal(ServantSkillReason.BurstGain, f.SkillReason);
         Assert.False(f.Combat.Pending);
     }
 

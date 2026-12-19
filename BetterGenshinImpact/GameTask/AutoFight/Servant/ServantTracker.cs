@@ -7,6 +7,15 @@ internal readonly record struct ServantReading(
     long At, double? Bond, int Gains, int Losses, long ChangedAt, bool Red,
     SkillCdState E, double? Seconds, bool QReady, long LastLargeGain = -1, bool QKnown = true)
 {
+    public const double MinChange = 1.5;
+
+    // 增减计数只说明期间发生过变化。契量回到动作起点时，不能把回弹当成一次新命中。
+    public bool GainedSince(ServantReading baseline) =>
+        Gains > baseline.Gains && Bond - baseline.Bond >= MinChange;
+
+    public bool LostSince(ServantReading baseline) =>
+        Losses > baseline.Losses && baseline.Bond - Bond >= MinChange;
+
     public bool ChangedSince(ServantReading baseline) => Gains != baseline.Gains || Losses != baseline.Losses;
     public static ServantReading Unknown => new(-1, null, 0, 0, 0, false, SkillCdState.Unknown, null, false, QKnown: false);
 }
@@ -16,6 +25,7 @@ internal sealed class ServantTracker
 {
     private ServantReading _value = ServantReading.Unknown;
     private long? _lastFrame;
+    private long _trackStart;
     private long? _redSince;
     private int _candidate;
     private double? _first;
@@ -48,12 +58,15 @@ internal sealed class ServantTracker
 
     public ServantReading TrackFrom(long now)
     {
+        _trackStart = now;
         _candidate = 0;
         return Read(now);
     }
 
     public void Observe(long now, double bond, bool red, SkillCdState e, double? seconds, bool qReady, bool qKnown = true)
     {
+        // now 是后台取帧开始时间，图标分类和 OCR 可能跨过动作起点。
+        if (now < _trackStart) return;
         if (now - _value.At >= 250) Hide();
         _visible = true;
         _redSince = red ? _redSince ?? now : null;
@@ -65,7 +78,7 @@ internal sealed class ServantTracker
 
         if (_value.Bond is not double stable)
         {
-            if (_first is double previous && Math.Abs(previous - bond) < 1.5)
+            if (_first is double previous && Math.Abs(previous - bond) < ServantReading.MinChange)
             {
                 next = next with { Bond = bond, ChangedAt = now };
                 _first = null;
@@ -75,7 +88,7 @@ internal sealed class ServantTracker
         else
         {
             var delta = bond - stable;
-            var direction = Math.Abs(delta) >= 1.5 ? Math.Sign(delta) : 0;
+            var direction = Math.Abs(delta) >= ServantReading.MinChange ? Math.Sign(delta) : 0;
             if (delta >= 20 || (direction != 0 && direction == _candidate))
             {
                 next = next with

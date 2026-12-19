@@ -30,6 +30,171 @@ public class ServantDetectionTests
     }
 
     [Fact]
+    public void SinglePixelAboveBarCannotSimulateWeaponGainWhenItDisappears()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        var color = new Scalar(135, 130, 252);
+        image.Rectangle(new Rect(895, 1005, 165, 4), color, -1);
+        var clean = ServantBondDetector.Read(image);
+        image.Rectangle(new Rect(940, 1001, 1, 1), color, -1);
+        Assert.Equal(clean, ServantBondDetector.Read(image));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(28)]
+    [InlineData(165)]
+    public void DetachedFireAndOverlappingColumnsDoNotChangeBond(int width)
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        var color = new Scalar(135, 130, 252);
+        if (width > 0) image.Rectangle(new Rect(1110 - width, 1002, width, 3), color, -1);
+        // 刻意让火光与契条完全同色。左侧亮斑、契条下方亮斑、两道错开的单行亮光。
+        image.Rectangle(new Rect(823, 1001, 31, 4), color, -1);
+        image.Rectangle(new Rect(1085, 1011, 9, 9), color, -1);
+        image.Rectangle(new Rect(876, 1000, 32, 1), color, -1);
+        image.Rectangle(new Rect(878, 1012, 32, 1), color, -1);
+        Assert.Equal(width * 200d / 220, ServantBondDetector.Read(image)!.Value, 4);
+    }
+
+    [Fact]
+    public void FlameTouchingOneRowAndCrossingBarCannotMoveItsEdges()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        var color = new Scalar(140, 144, 255);
+        image.Rectangle(new Rect(1000, 1003, 110, 4), color, -1);
+        image.Rectangle(new Rect(978, 1000, 22, 4), color, -1);
+        image.Rectangle(new Rect(1020, 1000, 12, 19), color, -1);
+        Assert.Equal(100d, ServantBondDetector.Read(image));
+    }
+
+    [Fact]
+    public void ConflictingHorizontalBandsAreUnknownInsteadOfGainOrLoss()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        var color = new Scalar(135, 130, 252);
+        image.Rectangle(new Rect(1082, 1002, 28, 3), color, -1);
+        image.Rectangle(new Rect(1030, 1016, 80, 3), color, -1);
+        Assert.Null(ServantBondDetector.Read(image));
+    }
+
+    [Fact]
+    public void MatchingThinUpperAndLowerEdgesCountAsOneBar()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        var color = new Scalar(135, 130, 252);
+        image.Rectangle(new Rect(1082, 1003, 28, 1), color, -1);
+        Assert.Equal(0, ServantBondDetector.Read(image));
+        image.Rectangle(new Rect(1082, 1017, 28, 1), color, -1);
+        Assert.Equal(28 * 200d / 220, ServantBondDetector.Read(image)!.Value, 4);
+    }
+
+    [Fact]
+    public void DamagedTwoRowBarIsNotReadAsZero()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        var color = new Scalar(135, 130, 252);
+        image.Rectangle(new Rect(1022, 1002, 88, 2), color, -1);
+        Assert.Equal(80d, ServantBondDetector.Read(image));
+        image.Rectangle(new Rect(1000, 1000, 22, 3), color, -1);
+        Assert.Null(ServantBondDetector.Read(image));
+    }
+
+    [Fact]
+    public void WashedOutBarIsUnknown()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        image.Rectangle(new Rect(950, 1000, 169, 20), new Scalar(140, 144, 255), -1);
+        Assert.Null(ServantBondDetector.Read(image));
+    }
+
+    [Theory]
+    [InlineData(28)]
+    [InlineData(88)]
+    [InlineData(165)]
+    [InlineData(300)]
+    public void PairedOutlineSurvivesColorShiftsAndBrokenRows(int width)
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        // 录像中契条上下边线的典型取色。红通道有时会低于原有的 252。
+        var left = 1110 - width;
+        image.Rectangle(new Rect(left, 1000, width, 4), new Scalar(127, 129, 250), -1);
+        image.Rectangle(new Rect(left, 1017, width, 3), new Scalar(128, 133, 249), -1);
+        image.Rectangle(new Rect(810, 1005, 87, 10), new Scalar(89, 90, 255), -1);
+        image.Rectangle(new Rect(left + 5, 1017, width / 5, 3), Scalar.Black, -1);
+        image.Rectangle(new Rect(1094, 1000, 3, 20), Scalar.Black, -1);
+        image.Rectangle(new Rect(1098, 1000, 9, 2), new Scalar(136, 140, 255), -1);
+        Assert.Equal(Math.Min(200, width * 200d / 220), ServantBondDetector.Read(image)!.Value, 4);
+    }
+
+    [Fact]
+    public void RelaxedColorAloneCannotTurnFireIntoBond()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        var glare = new Scalar(127, 129, 250);
+        image.Rectangle(new Rect(1040, 1000, 70, 4), glare, -1);
+        image.Rectangle(new Rect(810, 1016, 42, 4), glare, -1);
+        Assert.Equal(0, ServantBondDetector.Read(image));
+    }
+
+    [Fact]
+    public void SplitOutlineDoesNotBecomeAShorterBar()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        var color = new Scalar(140, 144, 255);
+        image.Rectangle(new Rect(1000, 1000, 110, 4), color, -1);
+        image.Rectangle(new Rect(1000, 1017, 110, 3), color, -1);
+        image.Rectangle(new Rect(1050, 1000, 18, 20), Scalar.Black, -1);
+        Assert.Null(ServantBondDetector.Read(image));
+    }
+
+    [Fact]
+    public void OutlineFlickerCannotTriggerSkillButRealChangesStillCount()
+    {
+        using var image = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        using var hud = new Mat(image, new Rect(800, 1000, 320, 20));
+        var tracker = new ServantTracker();
+        ServantReading Sample(long time, int width, int damaged = 0)
+        {
+            hud.SetTo(Scalar.Black);
+            if (width > 0)
+            {
+                var color = new Scalar(128, 133, 249);
+                image.Rectangle(new Rect(1110 - width, 1000, width, 4), color, -1);
+                image.Rectangle(new Rect(1110 - width + damaged, 1017, width - damaged, 3), color, -1);
+            }
+            var value = ServantBondDetector.Read(image);
+            if (value.HasValue) tracker.Observe(time, value.Value, false, SkillCdState.Ready, null, false);
+            else tracker.Hide();
+            return tracker.Read(time);
+        }
+
+        Sample(0, 0);
+        var empty = Sample(33, 0);
+        var hit = Sample(66, 28);
+        Assert.True(hit.GainedSince(empty));
+        Assert.Null(Sample(100, 28, 4).Bond);
+        Assert.Null(Sample(133, 28, 4).Bond);
+        Assert.False(Sample(166, 28).ChangedSince(hit));
+        Assert.False(Sample(200, 25).LostSince(hit));
+        Assert.True(Sample(233, 25).LostSince(hit));
+    }
+
+    [Fact]
+    public void RecognitionStartedBeforeChargeCannotSupplyTheHit()
+    {
+        var tracker = new ServantTracker();
+        void Sample(int time, double bond) => tracker.Observe(time, bond, false, SkillCdState.Ready, null, false);
+        Sample(10, 0);
+        Sample(20, 0);
+        var baseline = tracker.TrackFrom(50);
+        Sample(40, 25); // 动作开始前的画面，分类器稍后才返回。
+        Assert.Equal(baseline, tracker.Read(60));
+        Sample(70, 25);
+        Assert.True(tracker.Read(70).GainedSince(baseline));
+    }
+
+    [Fact]
     public void DistinctFramesAndCandidates()
     {
         var tracker = new ServantTracker();
