@@ -58,7 +58,8 @@ internal sealed class ExternalInterfaceEventHub
     {
         try
         {
-            _logger = App.GetService<ILogger<ExternalInterfaceEventHub>>() ?? (Microsoft.Extensions.Logging.ILogger)NullLogger.Instance;
+            // 库级状态机可在无产品 App 的隔离宿主运行，读取日志器不能启动真实 IPC/提权/应用单例。
+            _logger = System.Windows.Application.Current is App ? ReadDesktopLogger() : NullLogger.Instance;
         }
         catch
         {
@@ -66,8 +67,13 @@ internal sealed class ExternalInterfaceEventHub
         }
     }
 
+    // 在隔离宿主的 JIT 路径上不要提前触发拥有全局 Host 初始化器的 App 类型。
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static ILogger ReadDesktopLogger() => App.GetService<ILogger<ExternalInterfaceEventHub>>() ?? (ILogger)NullLogger.Instance;
+
     /// <summary>当前状态版本号：每条事件 +1，ext.task.status 快照同源携带。</summary>
     public long CurrentRevision => Interlocked.Read(ref _stateRevision);
+    internal bool HasSubscribers => !_subscribers.IsEmpty;
 
     public void Subscribe(
         Guid sessionId,

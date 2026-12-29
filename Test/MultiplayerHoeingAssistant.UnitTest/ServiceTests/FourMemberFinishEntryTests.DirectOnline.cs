@@ -25,6 +25,288 @@ public sealed partial class FourMemberFinishEntryTests
     [InlineData("purchaseManual")]
     public Task PurchaseReturnsOnceAndStartsOnlyAfterIdleUnlessStopped(string scenario) => RunRoomSwitchAsync(scenario);
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public Task PurchaseDirectOnlineHonorsResetOrder(bool resetFirst, bool manual)
+        => RunPurchaseDirectResetAsync(resetFirst, manual);
+
+    [Theory]
+    [InlineData("normal")]
+    [InlineData("released")]
+    [InlineData("exited")]
+    [InlineData("retry")]
+    [InlineData("liveReset")]
+    public Task LatePurchaseMainQueuesDuringActiveRound(string scenario)
+        => RunPurchaseDirectResetAsync(resetFirst: true, manual: true, scenario);
+
+    [Fact]
+    public Task NewPurchaseResetStillWinsAfterServerGenerationRollback()
+        => RunPurchaseDirectResetAsync(resetFirst: false, manual: true, generationRollback: true);
+
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(true, "normal")]
+    [InlineData(false, null)]
+    public Task QuickEliteDirectOnlineStartsAfterResetOfIdleOfflineMain(bool beforeFinish, string? lateScenario)
+        => RunPurchaseDirectResetAsync(resetFirst: false, manual: true, lateScenario,
+            quickCommandKey: "一键精英", resetDuringHoeing: beforeFinish);
+
+    private Task RunPurchaseDirectResetAsync(bool resetFirst, bool manual, string? lateScenario = null, bool generationRollback = false,
+        string quickCommandKey = "", bool resetDuringHoeing = false)
+        => RunInIsolatedApplicationAsync(async () =>
+        {
+            const string leaderUid = "100000076", waitingUid = "100000077";
+            var late = lateScenario != null;
+            await using var server = await IsolatedCoordinator.StartAsync($"purchase-direct-reset-{resetFirst}-{manual}-{lateScenario}");
+            var room = late ? new RecoveryRoom(server.Url, leaderUid, waitingUid) : new RecoveryRoom(server.Url);
+            await using var leader = new SignalRClient();
+            await using var waiting = new SignalRClient();
+            await using var third = new SignalRClient();
+            await using var x = new SignalRClient();
+            await using var y = new SignalRClient();
+            await using var z = new SignalRClient();
+            SignalRClient[] holders = [x, y, z];
+            for (var i = 0; i < holders.Length; i++) await room.JoinAsync(holders[i], room.Holders[i]);
+            await room.ConfigureAsync(x);
+            foreach (var holder in holders)
+            {
+                Assert.True(await holder.ReportOnlineEventAsync(1, true));
+                await room.SyncAsync(holder, new(room.Code, true, true, 1, RecoveryVersion: 1));
+            }
+
+            await using var bgi = new RecoveryBgi(executor: true);
+            var vm = room.CreateAssistant(observer: false);
+            var config = vm.Config!;
+            var target = config.ActiveRoomProfile!;
+            var roster = target.TeamUids.Except(room.Holders).ToList();
+            if (lateScenario is "released" or "exited")
+            {
+                var prior = (ArtifactsPurchaseLocalState)Call(vm, "GetPurchaseState", true)!;
+                prior.Ticket = "previous-ticket";
+                prior.SendGateClosed = true;
+                prior.TakeoverReleased = lateScenario == "released";
+                if (lateScenario == "exited")
+                {
+                    using var process = Process.GetCurrentProcess();
+                    prior.Epoch = new() { ProcessId = process.Id, StartTicksUtc = process.StartTime.ToUniversalTime().Ticks - 1 };
+                    Assert.False(CommandExecutor.ProbeOriginalBgiProcess(prior.Epoch));
+                }
+                Assert.True(prior.Save());
+                Set(vm, "_purchaseState", null!);
+            }
+            var source = new AssistantRoomProfile { Id = Guid.NewGuid().ToString("N"), Name = "锄地", ServerUrl = server.Url,
+                RoomCode = AssistConfig.GenerateLegacyRoomCode(roster), TeamUids = roster, Password = "source-password" };
+            config.RoomProfiles.Add(source);
+            config.ActiveRoomProfileId = config.ViewedRoomProfileId = source.Id;
+            source.ApplyTo(config);
+            vm.RoomCode = source.RoomCode;
+            var policy = new TaskConflictPolicySettings
+            {
+                RoomSwitch = Assert.Single(RoomSwitchCompletion.Choices(config, source.Id)) with { DirectOnline = true }
+            };
+            CompletionPolicyFields.Apply(config, policy);
+            var restarts = 0;
+            var root = Path.Combine(AssistantDataDirectory.Root, config.ClientInstanceId);
+            var host = new TaskCenterHost(Path.Combine(root, "flows"), Path.Combine(root, "runs"), Path.Combine(root, "catalog.json"),
+                () => bgi.External, null, null, () => (true, null), admissionWired: true, admissionSeams: new() { Occupied = false });
+            using var monitor = new BgiProcessMonitor(config.BgiPath, launchGuard: (_, _) => throw new InvalidOperationException());
+            try
+            {
+                await bgi.StartAsync();
+                Set(vm, "_externalClient", bgi.External);
+                Set(vm, "_taskCenterHost", host);
+                Set(vm, "_commandExecutor", new CommandExecutor(monitor, config.BgiPath, () => bgi.External, logger: vm.AddLog)
+                {
+                    BgiRunningProbeOverride = () => true, TaskStartBgiPresenceProbeOverride = () => true,
+                    StopProcessOverrideForTest = _ => throw new InvalidOperationException(),
+                    ResetProcessOverrideForTest = () => Task.FromResult(Interlocked.Increment(ref restarts) == 1),
+                    ResetReadyTimeoutForTest = TimeSpan.FromMilliseconds(200),
+                    ResetStatusQueryOverrideForTest = _ => Task.FromResult<IpcResponse?>(new() { Success = true,
+                        Data = System.Text.Json.JsonSerializer.Serialize(new { executionIdle = true, running = false, slotOccupied = false,
+                            takeoverActive = false, hasSuspendedTaskContext = false, queueDepth = 0, onlineGeneration = 0,
+                            currentTaskHandle = (string?)null, bgiEpoch = new { processId = bgi.External.ServerEpoch!.ProcessId,
+                                startTicksUtc = bgi.External.ServerEpoch.StartTicksUtc } }) })
+                });
+                await ConnectProductionClientAsync(vm);
+                var resetId = "reset_" + Guid.NewGuid().ToString("N");
+                var idleMain = quickCommandKey.Length > 0;
+                async Task<int> Reset()
+                {
+                    // 保留原旧指令时序用例：旧团购房有可接收的执行端时确实会登记物理复位。
+                    await using var prior = new SignalRClient();
+                    if (!idleMain) await room.JoinAsync(prior, room.Main);
+                    var reset = await x.ResetCoordinatedBatchAsync(resetId, idleMain ? ["*"] : roster.ToArray());
+                    Assert.Equal(resetId, reset.ResetId);
+                    Assert.False(reset.Found);
+                    Assert.True(reset.Generation > 0);
+                    if (!idleMain)
+                    {
+                        Assert.Contains((await room.ReadAsync(prior)).Instructions, i => i.Kind == "ResetLocal" && i.Id == resetId);
+                        await prior.DisposeAsync();
+                        await room.WaitForDisconnectAsync(x, room.Main);
+                    }
+                    else
+                    {
+                        // 现场全房重置时只有占位小号在房；清理和新上线按原协议完成。
+                        foreach (var holder in holders)
+                        {
+                            Assert.Contains((await room.ReadAsync(holder)).Instructions, i => i.Kind == "ResetLocal" && i.Id == resetId);
+                            await room.SyncAsync(holder, new(room.Code, true, false, 0, Acknowledged: [resetId], RecoveryVersion: 1));
+                            Assert.True(await holder.ReportOnlineEventAsync(2, true));
+                            Assert.True((await room.SyncAsync(holder, new(room.Code, true, true, 2, RecoveryVersion: 1))).Registration?.Registered);
+                        }
+                    }
+                    return reset.Generation;
+                }
+                var generation = resetFirst ? await Reset() + 1 : generationRollback ? int.MaxValue - 1 : 23;
+                var batch = CreateRoomSwitchBatch(room.Main, policy, bgi.External.ServerEpoch!,
+                    (string)Call(vm, "CurrentControlContext")!, manual, generation, quickCommandKey);
+                if (!resetDuringHoeing) FinishRoomSwitchBatch(batch);
+                if (!resetFirst)
+                {
+                    // 让重置与开锄、收尾落在可区分的时点，模拟主号不在团购房时留下的指令。
+                    await Task.Delay(100);
+                    var resetGeneration = await Reset();
+                    if (generationRollback) Assert.True(resetGeneration < generation);
+                    else Assert.True(resetGeneration > generation);
+                }
+                if (resetDuringHoeing) FinishRoomSwitchBatch(batch);
+                var expectOnline = idleMain || manual && resetFirst;
+                string? activeRound = null;
+                if (late)
+                {
+                    async Task Register(SignalRClient peer, string uid)
+                    {
+                        await room.JoinAsync(peer, uid);
+                        await room.SyncAsync(peer, new(room.Code, true, false, 0, Acknowledged: [resetId], RecoveryVersion: 1));
+                        Assert.True(await peer.ReportOnlineEventAsync(2, true));
+                        var registered = await room.SyncAsync(peer, new(room.Code, true, true, 2, "A", RecoveryVersion: 1));
+                        Assert.True(registered.Registration?.Registered, registered.Registration?.BlockedReason);
+                    }
+                    await Register(leader, leaderUid);
+                    await Register(waiting, waitingUid);
+                    if (lateScenario is "released" or "liveReset") await Register(third, room.Other);
+                    activeRound = (await room.ReadAsync(x)).View!.RoundFor(leaderUid);
+                    Assert.NotNull(activeRound);
+                }
+                string Diagnostics() => vm.RoomSwitchStatus + "\n" + vm.CommandLogsText + "\n" + server.Output;
+                // 控制首次准备上线的时序，让实时通知先到，或让轮询落在发送超时与原编号重试之间。
+                var gate = lateScenario is "retry" or "liveReset" ? (SemaphoreSlim)typeof(MainViewModel)
+                    .GetField("_purchaseGate", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(vm)! : null;
+                if (gate != null) await gate.WaitAsync();
+                try
+                {
+                    Set(vm, "_activeBatch", batch);
+                    Call(vm, "CompleteCoordinatedCleanup", batch, true);
+                    await WaitAsync(() => config.ActiveRoomProfileId == target.Id && CurrentClient(vm)?.IsControlRoomReady == true, Diagnostics);
+                    if (lateScenario == "retry")
+                        await WaitAsync(() => vm.CommandLogsText.Contains("保留原直接上线，暂不登记"), Diagnostics);
+                    if (lateScenario == "liveReset")
+                    {
+                        var current = CurrentClient(vm);
+                        var pending = Assert.Single((await room.ReadAsync(current)).Instructions, i => i.Id == resetId);
+                        var result = await (Task<CommandResult>)Call(vm, "ReceivePurchaseResetAsync", current,
+                            Call(vm, "GetPurchaseState", true)!, resetId, "", pending.ResetGeneration!.Value, pending.RequestedAtUtc!.Value)!;
+                        Assert.Equal("reset_superseded", result.ErrorCode);
+                    }
+                }
+                finally { gate?.Release(); }
+                var client = CurrentClient(vm);
+                await client.ReportControlStatusAsync(room.Status(room.Main));
+                Task Poll() => (Task)Call(vm, "PollArtifactsPurchaseRoomAsync", client, null!)!;
+                var state = (ArtifactsPurchaseLocalState)Call(vm, "GetPurchaseState", true)!;
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                while (!deadline.IsCancellationRequested && !(late ? restarts > 0 || room.Member((await room.ReadAsync(x)).View!).Registered == true
+                    : expectOnline ? state.Round?.NativeStarted == true : state.IsHandled(resetId)))
+                {
+                    if (state.ResetRecovery != null) await (Task)Call(vm, "ResumePendingPurchaseResetAsync", state)!;
+                    await Poll();
+                    await Task.Delay(50);
+                }
+                if (late)
+                {
+                    Assert.True(restarts == 0, Diagnostics());
+                    await Poll();
+                    var view = (await room.ReadAsync(x)).View!;
+                    Assert.True(room.Member(view).Registered, Diagnostics());
+                    Assert.Equal(activeRound, view.RoundFor(leaderUid));
+                    Assert.True(view.Members.Single(m => m.Uid == waitingUid).Registered);
+                    if (third.IsControlRoomReady) Assert.True(view.Members.Single(m => m.Uid == room.Other).Registered);
+                    Assert.Null(view.RoundFor(room.Main));
+                    Assert.Equal(!idleMain, state.IsHandled(resetId));
+                    Assert.Null(state.Ticket);
+                    Assert.False(state.SendGateClosed);
+                    Assert.DoesNotContain((await room.ReadAsync(client)).Instructions, i => i.Id == resetId);
+                    var observer = room.CreateAssistant(observer: true);
+                    try
+                    {
+                        Assert.False(observer.QuickPurchaseCommand.CanExecute(room.Main));
+                        var remote = await ConnectProductionClientAsync(observer);
+                        await (Task)Call(observer, "RefreshAssistantRoomSnapshotAsync", remote)!;
+                        await (Task)Call(observer, "RefreshPurchaseMonitorRoomAsync", remote, true)!;
+                        Assert.True(observer.Members.Single(m => m.PlayerUid == room.Main).OnlineReady);
+                        Assert.True(room.Member((await room.ReadAsync(remote)).View!).Registered);
+                        Assert.Null(Call(observer, "GetPurchaseState", false));
+                    }
+                    finally { await DisposeRecoveryAssistantAsync(observer); }
+                    Assert.Equal(0, bgi.Jobs.ManualStarts);
+                    Assert.Equal(0, restarts);
+                    if (lateScenario == "released")
+                    {
+                        // 新的单人重置仍应撤销刚登记的主号，不影响正在运行的队友。
+                        var fresh = "reset_" + Guid.NewGuid().ToString("N");
+                        Assert.Equal(fresh, (await x.ResetCoordinatedBatchAsync(fresh, [room.Main])).ResetId);
+                        while (!deadline.IsCancellationRequested && !state.IsHandled(fresh))
+                        {
+                            await Poll();
+                            if (state.ResetRecovery != null) await (Task)Call(vm, "ResumePendingPurchaseResetAsync", state)!;
+                            await Task.Delay(50);
+                        }
+                        Assert.True(state.IsHandled(fresh), Diagnostics());
+                        Assert.Equal(1, restarts);
+                        Assert.True(state.Revoked);
+                        var after = (await room.ReadAsync(x)).View!;
+                        Assert.False(room.Member(after).Registered);
+                        Assert.Equal(activeRound, after.RoundFor(leaderUid));
+                    }
+                    return;
+                }
+                Assert.True(state.IsHandled(resetId) == !idleMain, Diagnostics());
+                await Poll();
+                Assert.DoesNotContain((await room.ReadAsync(client)).Instructions, i => i.Id == resetId);
+                if (expectOnline)
+                {
+                    Assert.Equal(0, restarts);
+                    Assert.True(state.Round is { NativeStarted: true, ManualTakeover: false }, Diagnostics());
+                    bgi.AssertPurchaseStart(state.Round!, room);
+                    Assert.Equal(state.Round!.Context.RoundId, (await room.ReadAsync(x)).View!.RoundFor(room.Main));
+                    if (idleMain)
+                    {
+                        var replay = await (Task<CommandResult>)Call(vm, "ReceivePurchaseResetAsync", client,
+                            state, resetId, "", generation, DateTimeOffset.UtcNow)!;
+                        Assert.Equal("reset_unconfirmed", replay.ErrorCode);
+                    }
+                    else
+                    {
+                        var replay = await (Task<CommandResult>)Call(vm, "ResetLocalExecutionStateAsync", resetId, "", 0)!;
+                        Assert.Equal("reset_superseded", replay.ErrorCode);
+                    }
+                    await Poll();
+                    Assert.Equal(0, restarts);
+                    Assert.Equal(1, bgi.Jobs.ManualStarts);
+                }
+                else
+                {
+                    Assert.Equal(1, restarts);
+                    Assert.True(state.Revoked);
+                    Assert.Equal(0, bgi.Pipe.CountOf("ext.task.start"));
+                }
+            }
+            finally { await DisposeRecoveryAssistantAsync(vm, host); }
+        });
+
     private Task RunRoomSwitchAsync(string scenario)
         => RunInIsolatedApplicationAsync(async () =>
         {
@@ -159,7 +441,8 @@ public sealed partial class FourMemberFinishEntryTests
                     return;
                 }
 
-                var batch = CompletedRoomSwitchBatch(self, policy, external.ServerEpoch!, (string)Call(vm, "CurrentControlContext")!);
+                var batch = CreateRoomSwitchBatch(self, policy, external.ServerEpoch!, (string)Call(vm, "CurrentControlContext")!);
+                FinishRoomSwitchBatch(batch);
                 Set(vm, "_activeBatch", batch);
                 Call(vm, "CompleteCoordinatedCleanup", batch, true);
                 string Diagnostics() => vm.RoomSwitchStatus + "\n" + store.GetTransition(sourceKey)?.Message + "\n" + server.Output;
@@ -254,26 +537,34 @@ public sealed partial class FourMemberFinishEntryTests
         return completion;
     }
 
-    private static OnlineHoeingBatch CompletedRoomSwitchBatch(string self, TaskConflictPolicySettings policy, BgiEpoch epoch, string context)
+    private static OnlineHoeingBatch CreateRoomSwitchBatch(string self, TaskConflictPolicySettings policy, BgiEpoch epoch, string context,
+        bool manual = false, int generation = 23, string quickCommandKey = "")
     {
-        var finished = new CoordinatedBatchSnapshot(Guid.NewGuid().ToString("N"), 23, 1, 0, 1, "completed", "")
+        var start = new CoordinatedBatchSnapshot(Guid.NewGuid().ToString("N"), generation, 1, 0, 1, "running", "")
         {
-            Protocol = "hoeing.start.v2", ParticipantUids = [self],
+            Protocol = "hoeing.start.v2", ParticipantUids = [self], Source = manual ? "manual" : "online", UseCompletionActions = manual,
+            QuickCommandKey = quickCommandKey,
             Bindings = new Dictionary<string, IReadOnlyList<CoordinatedHoeingBinding>> { [self] = [new("锄地", "group")] },
-            Members = [new(self, "cleaned", "") { Result = "succeeded" }],
         };
-        var batch = new OnlineHoeingBatch(finished, self, policy) { ExecutionEpoch = epoch, StateContinuationStopVersion = 0,
-            TakenOver = true, PolicyTicketReleased = true, LocalCleanupConfirmed = true };
+        var batch = new OnlineHoeingBatch(start, self, policy) { ExecutionEpoch = epoch, StateContinuationStopVersion = 0, TakenOver = true };
+        batch.FreezeControlContext(context);
+        return batch;
+    }
+
+    private static void FinishRoomSwitchBatch(OnlineHoeingBatch batch)
+    {
+        var epoch = batch.ExecutionEpoch!;
         var job = Guid.NewGuid().ToString("N");
-        var key = CoordinatedBatchLoop.RequestKey(batch.BatchId, self, 0, 0);
+        var key = CoordinatedBatchLoop.RequestKey(batch.BatchId, batch.SelfUid, 0, 0);
         batch.RecordRoomBindingSuccess(0, 0, job, key, epoch, new() { TaskHandle = job, IdempotencyKey = key,
             Epoch = epoch, Status = "completed", ExecutionExitConfirmed = true,
             HoeingEvidence = new() { Started = 1, Completed = 1, Sealed = true, JobResult = "Ran" } });
-        batch.FreezeControlContext(context);
         batch.MarkLocalSuccess(epoch);
         batch.RecordRoomReleaseBoundary();
+        batch.PolicyTicketReleased = true;
+        batch.LocalCleanupConfirmed = true;
         batch.MarkLocalExecutionReleased();
-        batch.ObserveRoomCompletionAuthority(finished);
-        return batch;
+        batch.ObserveRoomCompletionAuthority(batch.Start! with { Phase = "completed", Revision = 2,
+            Members = [new(batch.SelfUid, "cleaned", "") { Result = "succeeded" }] });
     }
 }

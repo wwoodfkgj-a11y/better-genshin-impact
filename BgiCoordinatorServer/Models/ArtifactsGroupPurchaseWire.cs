@@ -19,8 +19,44 @@ public static class ControlRoomType
     public const string Hoeing = "hoeing";
     public const string Purchase = "purchase";
     public const string Pot = "pot";
-    public static bool IsValid(string? value) => value is Auto or Hoeing or Purchase or Pot;
+    public const string ChuanSan = "chuansan";
+    public static bool IsValid(string? value) => value is Auto or Hoeing or Purchase or Pot or ChuanSan;
 }
+
+// 主号人数从名单计算。账号池与房间成员分开，首次登录前不要求小号 UID。
+public sealed record ChuanSanRoomSettings(string[] MainUids, int HoldersPerGroup, int HolderWorlds,
+    bool MainWorlds, bool HoldersFollow, bool PrepareNext, bool StopOnAllExp)
+{
+    public const string Capability = "chuansan.settings.v1";
+    public int PartySize => MainUids.Length + HoldersPerGroup;
+
+    public string? Validate(IReadOnlyCollection<string> members)
+    {
+        if (MainUids is not { Length: >= 1 and <= 3 } || MainUids.Distinct(StringComparer.Ordinal).Count() != MainUids.Length
+            || MainUids.Any(uid => string.IsNullOrWhiteSpace(uid) || !members.Contains(uid)))
+            return "请从本房成员中选择 1～3 个不同的主号。";
+        if (HoldersPerGroup < 1 || HoldersPerGroup > 4 - MainUids.Length)
+            return "每组至少 1 个小号，主号和小号合计须为 2～4 人。";
+        return HolderWorlds < 1 ? "本次小号世界数须为正整数。" : null;
+    }
+}
+
+public sealed record ChuanSanAccount(string Login, string Password, string? Environment = null, string? Nickname = null);
+public sealed record ChuanSanAccountView(string Id, string Login, string? Environment, string? Uid, string? Nickname, string? Status);
+public sealed record ChuanSanPoolRequest(string RoomCode, string PlayerUid, string Password,
+    ChuanSanAccount[]? Import = null, string[]? Remove = null, string? Revision = null,
+    string[]? Bind = null, string? Environment = null);
+public sealed record ChuanSanPoolReply(bool Accepted, string? Reason = null, string? Revision = null,
+    ChuanSanAccountView[]? Accounts = null);
+public sealed record ChuanSanPreparation(string Id, string? Login, string? Password, bool Switch, bool Cancel, DateTimeOffset RequestedAt);
+public sealed record ChuanSanLoginReport(string Id, string? Uid, string? Reason = null, bool ManualStop = false, string? Nickname = null);
+public sealed record ChuanSanRequest(string RoomCode, string Operation = "sync", string? RequestId = null,
+    ChuanSanLoginReport? Login = null, PotReport? Report = null, string? ExpectedBatch = null, string? Revision = null,
+    string? CompletedResetId = null);
+public sealed record ChuanSanReply(bool Accepted, string? Reason = null, string? BatchId = null, bool Active = false,
+    string? Summary = null, ChuanSanPreparation? Prepare = null, PotAssignment? Assignment = null,
+    string? GameUid = null, DateTimeOffset? ServerTime = null, string? Revision = null, bool Main = false, string? MainBinding = null,
+    string? ResumeResetId = null);
 
 public sealed record PurchaseRoomSettings(List<string> HolderUids, int MainOnlineWaitSeconds = 180,
     int FinalOnlineWaitSeconds = 3600, int HolderPreparationWaitSeconds = 3600,
@@ -36,7 +72,11 @@ public sealed record PurchaseSnapshot(bool HostReady, IReadOnlyList<PurchaseMemb
     IReadOnlyList<string>? UnconfirmedRoutes = null, DateTime? ServerTimeUtc = null);
 
 public sealed record PurchaseContext(string RoundId, string LocalUid, string HostUid,
-    IReadOnlyDictionary<string, string> MemberNames, bool ShortRouteMode = false);
+    IReadOnlyDictionary<string, string> MemberNames, bool ShortRouteMode = false)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExecutionRegistration { get; init; }
+}
 
 public sealed record PurchaseReport(PurchasePhase Phase, int Seat = 0, string? MemberUid = null,
     string? Route = null, string? Reason = null, long Visit = 0, long ObservationId = 0,
@@ -48,7 +88,8 @@ public sealed record PurchaseEvent(string RoundId, string Kind, PurchaseReport? 
 public sealed record PurchaseInstruction(string Id, string Kind, string RoundId, PurchaseContext? Context = null,
     string? Reason = null, bool? RunCompletionAction = null, bool Manual = false, int? OnlineGeneration = null,
     string? SupersededStartInstructionId = null, DateTimeOffset? RequestedAtUtc = null,
-    string? SupersededResetId = null, string? ResetBatchId = null, int? ResetGeneration = null);
+    string? SupersededResetId = null, string? ResetBatchId = null, int? ResetGeneration = null,
+    bool OnlineAfterReset = false);
 
 // 最终等待只允许确认当前整份离线名单。没有确认号时仅展示，不能人工结批。
 public sealed record PurchaseFinalWait(string BatchId, DateTime WaitUntilUtc, IReadOnlyList<string> MainUids,
@@ -91,7 +132,8 @@ public sealed record PurchaseSyncRequest(string RoomCode, bool Binding, bool Onl
     int OnlineGeneration, string? BulkRoute = null, PurchaseRoomSettings? Settings = null,
     IReadOnlyList<PurchaseEvent>? Events = null, IReadOnlyList<string>? Acknowledged = null, bool BindingKnown = false,
     bool AutomaticHolderOnline = false, IReadOnlyList<string>? LiveManualOnlineAcknowledged = null,
-    int RecoveryVersion = 0, bool DeferForManualWork = false, bool RegistrationProbe = false);
+    int RecoveryVersion = 0, bool DeferForManualWork = false, bool RegistrationProbe = false,
+    IReadOnlyList<int>? ReplacedRegistrationGenerations = null, bool RenewedConfirmedRegistration = false);
 
 // 监控端 false 只有在 RoomPurposeConfirmed 为 true 时才表示已确认普通房间；旧回执缺省仍为未知。
 public sealed record PurchaseSyncReply(bool IsPurchaseRoom, PurchaseRoomSettings? Settings,

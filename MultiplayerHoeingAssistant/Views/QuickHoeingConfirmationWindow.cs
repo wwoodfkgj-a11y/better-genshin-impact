@@ -30,25 +30,30 @@ public sealed class QuickHoeingConfirmationWindow : Window
             .ToDictionary(g => g.Key, g => g.First().CompletionAction!, StringComparer.Ordinal);
         Title = isPurchase ? "确认下发狗粮团购" : "确认下发一键锄地";
         Width = 620;
-        Height = Math.Min((isPurchase ? 330 : 300) + members.Count * (isPurchase ? 116 : 86), 690);
-        MaxHeight = Math.Max(350, SystemParameters.WorkArea.Height - 48);
+        ReserveFourMemberHeight(this, isPurchase);
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         ResizeMode = ResizeMode.NoResize;
         FontFamily = new FontFamily("HarmonyOS Sans SC, Microsoft YaHei");
         Background = Brush(0x1B, 0x19, 0x43);
+        MemberDialogTheme.Apply(this);
         FitToOwnerWorkArea(this);
 
         var grid = new Grid { Margin = new Thickness(20) };
         foreach (var size in new[] { GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto })
             grid.RowDefinitions.Add(new RowDefinition { Height = size });
-        grid.Children.Add(Text(isPurchase ? $"确认安排 {members.Count} 个主号执行狗粮团购？每组分配三个占位小号。"
-            : $"确认对 {members.Count} 个成员下发「一键锄地」？", 15, Brush(0xE8, 0xC9, 0x6D)));
+        var heading = Text(isPurchase ? $"确认安排 {members.Count} 个主号执行狗粮团购？每组分配三个占位小号。"
+            : $"确认对 {members.Count} 个成员下发「一键锄地」？", 15, Brush(0xE8, 0xC9, 0x6D));
+        heading.FontWeight = FontWeights.SemiBold;
+        heading.TextAlignment = TextAlignment.Center;
+        grid.Children.Add(heading);
 
         var list = new StackPanel();
         foreach (var member in members)
         {
-            var row = new StackPanel { Margin = new Thickness(0, 0, 0, 14), Tag = member.Uid };
-            row.Children.Add(Text(member.Name, 13, Brush(0xF4, 0xF2, 0xFA)));
+            var row = new StackPanel { Tag = member.Uid };
+            var name = Text(member.Name, 13, Brush(0xF4, 0xF2, 0xFA));
+            name.FontWeight = FontWeights.SemiBold;
+            row.Children.Add(name);
             if (isPurchase)
             {
                 var binding = Text("", 12, Brush(0xB8, 0xB1, 0xD4));
@@ -65,9 +70,12 @@ public sealed class QuickHoeingConfirmationWindow : Window
                 row.Children.Add(Text("锄地后动作：" + (member.CompletionAction?.Description ?? "尚未上报（需更新该成员助手）"),
                     12, Brush(0xE8, 0xC9, 0x6D)));
             }
-            list.Children.Add(row);
+            list.Children.Add(new Border
+            {
+                Child = row, Style = (Style)FindResource("MemberDialogCard")
+            });
         }
-        var scroll = new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 16, 0, 8) };
+        var scroll = new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 12, 0, 8) };
         Grid.SetRow(scroll, 1);
         grid.Children.Add(scroll);
 
@@ -101,7 +109,7 @@ public sealed class QuickHoeingConfirmationWindow : Window
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
         var cancel = new Button { Content = "取消", Width = 90, Height = 32, Margin = new Thickness(0, 0, 8, 0), IsCancel = true };
         ConfirmButton = new Button { Content = "确认下发", Width = 100, Height = 32, IsDefault = true,
-            Background = Brush(0xE8, 0xC9, 0x6D), Foreground = Brush(0x3A, 0x2F, 0x16) };
+            Style = (Style)FindResource("MemberDialogPrimaryButton") };
         ConfirmButton.Click += (_, _) =>
         {
             ConfirmedCompletionActions = !isPurchase && UseCompletionActions ? _displayedActions : null;
@@ -124,6 +132,15 @@ public sealed class QuickHoeingConfirmationWindow : Window
         row.Completion.Text = "完成后动作：" + (member.PurchaseCompletionDescription ?? ArtifactsPurchaseBinding.CompletionDescription(member.CompletionAction));
     }
 
+    // 所有按成员列出任务的快捷确认窗至少按四名成员预留高度，长内容仍可继续增长。
+    internal static void ReserveFourMemberHeight(Window window, bool isPurchase = false)
+    {
+        var preferredHeight = isPurchase ? 740d : 630d;
+        window.MaxHeight = Math.Min(isPurchase ? 760 : 690, Math.Max(240, SystemParameters.WorkArea.Height - 24));
+        window.MinHeight = Math.Min(preferredHeight, window.MaxHeight);
+        window.SizeToContent = SizeToContent.Height;
+    }
+
     // Both manual confirmation dialogs keep their content scrollable and buttons visible on the owner's screen.
     internal static void FitToOwnerWorkArea(Window window)
     {
@@ -133,10 +150,30 @@ public sealed class QuickHoeingConfirmationWindow : Window
                 || Helpers.DpiAwarenessController.GetLogicalWorkAreaRect(window, window.Owner) is not { } work) return;
             const double margin = 12;
             window.MaxWidth = Math.Min(window.MaxWidth, Math.Max(280, work.Width - margin * 2));
-            window.MaxHeight = Math.Max(240, work.Height - margin * 2);
+            window.MinWidth = Math.Min(window.MinWidth, window.MaxWidth);
             window.Width = Math.Min(window.Width, window.MaxWidth);
-            window.Height = Math.Min(window.Height, window.MaxHeight);
-            Helpers.DpiAwarenessController.PlaceWithinWorkArea(window, work, window.Height, margin);
+            var availableHeight = Math.Max(240, work.Height - margin * 2);
+            if (window.SizeToContent == SizeToContent.Height)
+            {
+                window.MaxHeight = Math.Min(window.MaxHeight, availableHeight);
+                window.MinHeight = Math.Min(window.MinHeight, window.MaxHeight);
+                // 自适应窗口先由 WPF 按属主居中，最终内容渲染后再用实测高度定位。
+                // 使用 MaxHeight 提前定位会让很矮的确认框停在屏幕顶端。
+                window.ContentRendered += (_, _) =>
+                    Helpers.DpiAwarenessController.PlaceWithinWorkArea(window, work, window.ActualHeight, margin);
+                window.SizeChanged += (_, e) =>
+                {
+                    if (window.IsLoaded && e.HeightChanged && window.Top + window.ActualHeight > work.Bottom - margin)
+                        Helpers.DpiAwarenessController.PlaceWithinWorkArea(window, work, window.ActualHeight, margin);
+                };
+            }
+            else
+            {
+                window.MaxHeight = availableHeight;
+                window.MinHeight = Math.Min(window.MinHeight, window.MaxHeight);
+                window.Height = Math.Min(window.Height, window.MaxHeight);
+                Helpers.DpiAwarenessController.PlaceWithinWorkArea(window, work, window.Height, margin);
+            }
         };
     }
 

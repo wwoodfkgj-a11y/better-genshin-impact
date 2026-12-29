@@ -609,6 +609,10 @@ public sealed class ArtifactsGroupPurchaseIntegrationTests
         var completed = await Sync(h, clients[b], new(code, true, true, 1, Events: [new(start.RoundId, "groupCompleted")]));
         Assert.True(completed.View!.Ended);
         Assert.Equal(true, Assert.Single(completed.Instructions.Where(i => i.Kind == "CompletionAction")).RunCompletionAction);
+        Assert.True((await h.Ops.ReportOnlineEventAsync(clients[b], 1, true, code)).Success);
+        var settledOffline = await Sync(h, clients[b], new(code, true, false, 1));
+        Assert.Contains(settledOffline.Instructions, instruction => instruction.Kind == "CompletionAction");
+        Assert.False(h.RoomManager.HasLiveOnlineIntent("CTRL_" + code, b, h.RoomManager.ControlUtcNow));
         Assert.Empty((await Sync(h, clients[a], new(code, true, true, 1))).Instructions);
         foreach (var holder in holders)
         {
@@ -626,6 +630,10 @@ public sealed class ArtifactsGroupPurchaseIntegrationTests
         // 旧后动作和上线撤回不是对本次新手工项的取消。各端真实消费旧动作后以自己的新代次继续。
         await Sync(h, clients[b], new(code, true, false, 1, Acknowledged: makeup.Instructions.Where(i => i.Kind != "ManualOnline").Select(i => i.Id).ToArray()));
         await Sync(h, clients[b], new(code, true, true, 2, BulkRoute: "B", Acknowledged: [makeupManual.Id]));
+        Assert.True((await h.Ops.ReportOnlineEventAsync(clients[b], 2, true, code)).Success);
+        var staleOffline = await Sync(h, clients[b], new(code, true, false, 1));
+        Assert.Empty(staleOffline.Instructions);
+        Assert.True(h.RoomManager.HasLiveOnlineIntent("CTRL_" + code, b, h.RoomManager.ControlUtcNow));
         foreach (var holder in holders)
         {
             var oldCompletion = await Sync(h, clients[holder], new(code, true, true, 1));
@@ -708,6 +716,63 @@ public sealed class ArtifactsGroupPurchaseIntegrationTests
             foreach (var order in ack.Instructions.Where(i => i.Kind == "StartRound")) orders.Add(order.Id);
         }
         Assert.Single(orders);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FullPurchaseResetSkipsIdleOfflineMainsButPreservesRequiredCleanup(bool explicitTargets, bool legacyRecord)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "purchase-role-reset-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var auth = new ControlRoomAuth(root);
+            var (h, code, clients) = await Room(auth: auth, roomType: ControlRoomType.Purchase);
+            var owner = clients[Uids[4]];
+            var idle = Uids[0];
+            var waiting = Uids[1];
+            var holder = Uids[6];
+            await Sync(h, owner, new(code, true, false, 0, Settings: new(Uids.Skip(4).ToList())));
+            Assert.True((await Manual(h, owner, new(code, [waiting]))).Accepted);
+            var notice = Assert.Single((await Sync(h, clients[waiting], new(code, true, false, 0))).Instructions, i => i.Kind == "ManualOnline");
+            await Sync(h, clients[waiting], new(code, true, true, 8, "A", Acknowledged: [notice.Id]));
+            foreach (var uid in new[] { idle, waiting, Uids[2], holder }) await h.Ops.HandleDisconnectAsync(clients[uid], null);
+            var reset = await h.Ops.ResetCoordinatedBatchAsync(owner, "role-reset", explicitTargets ? Uids : ["*"]);
+            var saved = auth.ReadPurchaseState(code)!;
+            Assert.DoesNotContain(saved.Instructions[idle], i => i.Kind == "ResetLocal");
+            Assert.DoesNotContain(saved.Instructions[Uids[2]], i => i.Kind == "ResetLocal");
+            foreach (var uid in new[] { waiting, Uids[3], Uids[4], Uids[5], holder })
+                Assert.Contains(saved.Instructions[uid], i => i.Kind == "ResetLocal" && i.Id == reset.ResetId);
+            if (legacyRecord)
+            {
+                // 模拟旧版按完整名单无条件保存的指令。原候场及占位清理仍应保留。
+                saved.Instructions[idle].Add(new(reset.ResetId, "ResetLocal", "", ResetGeneration: reset.Generation));
+                foreach (var uid in new[] { idle, waiting, holder })
+                    saved.ResetOnline![uid] = saved.ResetOnline[uid] with { LocalResetRequired = null };
+                auth.SavePurchaseState(code, saved);
+            }
+            var restarted = new GatewayTestHarness(controlRoomAuth: new ControlRoomAuth(root));
+            foreach (var uid in new[] { Uids[4], waiting, idle, holder })
+            {
+                await restarted.Dispatcher.DispatchAsync(clients[uid], GatewayTestHarness.HelloEnvelope());
+                await JoinExecutor(restarted, code, clients[uid], uid);
+            }
+            foreach (var uid in new[] { waiting, holder })
+                Assert.Contains((await Sync(restarted, clients[uid], new(code, true, false, 0, RecoveryVersion: 1))).Instructions,
+                    i => i.Kind == "ResetLocal" && i.Id == reset.ResetId);
+            var returned = clients[idle];
+            Assert.DoesNotContain((await Sync(restarted, returned, new(code, true, false, 0, RecoveryVersion: 1))).Instructions, i => i.Kind == "ResetLocal");
+            Assert.True((await Command<ControlRoomResult>(restarted, returned, "control.reportOnlineEvent",
+                new { roomCode = code, generation = 1, isOnlineReady = true })).Success);
+            var ready = await Sync(restarted, returned, new(code, true, true, 1, "A", RecoveryVersion: 1));
+            Assert.True(ready.Registration?.Registered, ready.Registration?.BlockedReason);
+            await restarted.Ops.ResetCoordinatedBatchAsync(owner, reset.ResetId, Uids);
+            var replay = await Sync(restarted, returned, new(code, true, true, 1, "A", RecoveryVersion: 1));
+            Assert.True(replay.Registration?.Registered);
+            Assert.DoesNotContain(replay.Instructions, i => i.Kind == "ResetLocal");
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
     }
 
     [Theory]

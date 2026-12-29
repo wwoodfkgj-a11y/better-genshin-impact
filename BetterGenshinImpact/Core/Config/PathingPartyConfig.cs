@@ -6,6 +6,7 @@ using BetterGenshinImpact.GameTask.AutoFightOfficial;
 using CommunityToolkit.Mvvm.ComponentModel;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json.Serialization;
 using Serilog.Core;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -48,6 +49,13 @@ public partial class PathingPartyConfig : ObservableObject, IJsonOnDeserialized
 
     [JsonIgnore]
     public bool SkipPartySwitch { get; set; }
+
+    // 只保留本轮明确覆盖的字段，按队伍重新生成追踪配置时仍需采用这些值。
+    [JsonIgnore]
+    internal Dictionary<string, string>? RoomPartyValues { get; set; }
+
+    [JsonIgnore]
+    internal string? RoomStrategyName => RoomPartyValues?.GetValueOrDefault("strategyName");
     
     // 切换队伍前是否前往须弥七天神像
     [ObservableProperty]
@@ -183,13 +191,170 @@ public partial class PathingPartyConfig : ObservableObject, IJsonOnDeserialized
     [ObservableProperty]
     private int _distance = 45;
     
+    // 新配置默认各角色 45；旧配置反序列化时，未保存的角色距离继承当时的 Distance。
+    private int? _teapotMavuikaDistance;
+    public int TeapotMavuikaDistance
+    {
+        get => _teapotMavuikaDistance ?? 45;
+        set
+        {
+            if (SetProperty(ref _teapotMavuikaDistance, Math.Max(0, value), nameof(TeapotMavuikaDistance)))
+                NotifyTeapotDistanceChanged("玛薇卡");
+        }
+    }
+
+    private int? _teapotVaresaDistance;
+    public int TeapotVaresaDistance
+    {
+        get => _teapotVaresaDistance ?? 45;
+        set
+        {
+            if (SetProperty(ref _teapotVaresaDistance, Math.Max(0, value), nameof(TeapotVaresaDistance)))
+                NotifyTeapotDistanceChanged("瓦雷莎");
+        }
+    }
+
+    private int? _teapotXilonenDistance;
+    public int TeapotXilonenDistance
+    {
+        get => _teapotXilonenDistance ?? 45;
+        set
+        {
+            if (SetProperty(ref _teapotXilonenDistance, Math.Max(0, value), nameof(TeapotXilonenDistance)))
+                NotifyTeapotDistanceChanged("希诺宁");
+        }
+    }
+
+    private int? _teapotAnastasyaDistance;
+    public int TeapotAnastasyaDistance
+    {
+        get => _teapotAnastasyaDistance ?? 45;
+        set
+        {
+            if (SetProperty(ref _teapotAnastasyaDistance, Math.Max(0, value), nameof(TeapotAnastasyaDistance)))
+                NotifyTeapotDistanceChanged("安娜丝塔夏");
+        }
+    }
+
+    public int GetTeapotDistance(string? avatar) => avatar switch
+    {
+        "玛薇卡" => TeapotMavuikaDistance,
+        "瓦雷莎" => TeapotVaresaDistance,
+        "希诺宁" => TeapotXilonenDistance,
+        "安娜丝塔夏" => TeapotAnastasyaDistance,
+        _ => Distance
+    };
+
+    // 连续赶路的普通途经点到达距离，与技能启动距离分别保存。
+    private int _teapotMavuikaArrivalDistance = 8;
+    public int TeapotMavuikaArrivalDistance
+    {
+        get => _teapotMavuikaArrivalDistance;
+        set => SetProperty(ref _teapotMavuikaArrivalDistance, Math.Max(1, value));
+    }
+
+    private int _teapotVaresaArrivalDistance = 10;
+    public int TeapotVaresaArrivalDistance
+    {
+        get => _teapotVaresaArrivalDistance;
+        set => SetProperty(ref _teapotVaresaArrivalDistance, Math.Max(1, value));
+    }
+
+    private int _teapotXilonenArrivalDistance = 6;
+    public int TeapotXilonenArrivalDistance
+    {
+        get => _teapotXilonenArrivalDistance;
+        set => SetProperty(ref _teapotXilonenArrivalDistance, Math.Max(1, value));
+    }
+
+    private int _teapotAnastasyaArrivalDistance = 6;
+    public int TeapotAnastasyaArrivalDistance
+    {
+        get => _teapotAnastasyaArrivalDistance;
+        set => SetProperty(ref _teapotAnastasyaArrivalDistance, Math.Max(1, value));
+    }
+
+    internal int? GetTeapotArrivalDistance(string? avatar) => avatar switch
+    {
+        "玛薇卡" => TeapotMavuikaArrivalDistance,
+        "瓦雷莎" => TeapotVaresaArrivalDistance,
+        "希诺宁" => TeapotXilonenArrivalDistance,
+        "安娜丝塔夏" => TeapotAnastasyaArrivalDistance,
+        _ => null
+    };
+
+    private void SetTeapotDistance(string? avatar, int value)
+    {
+        switch (avatar)
+        {
+            case "玛薇卡": TeapotMavuikaDistance = value; break;
+            case "瓦雷莎": TeapotVaresaDistance = value; break;
+            case "希诺宁": TeapotXilonenDistance = value; break;
+            case "安娜丝塔夏": TeapotAnastasyaDistance = value; break;
+        }
+    }
+
+    private void NotifyTeapotDistanceChanged(string avatar)
+    {
+        if (TeapotHurryOnAvatar == avatar) OnPropertyChanged(nameof(TeapotPrimaryDistance));
+        if (TeapotRelayAvatar == avatar) OnPropertyChanged(nameof(TeapotSecondaryDistance));
+    }
+
+    [JsonIgnore]
+    public bool TeapotEnabled => !string.IsNullOrEmpty(TeapotHurryOnAvatar);
+    [JsonIgnore]
+    public bool TeapotPrimaryDistanceEnabled => TeapotRelayDecisions.Supported(TeapotHurryOnAvatar);
+    [JsonIgnore]
+    public bool TeapotSecondaryDistanceEnabled => TeapotEnabled && TeapotRelayDecisions.Supported(TeapotRelayAvatar);
+
+    [JsonIgnore]
+    public int? TeapotPrimaryDistance
+    {
+        get => TeapotPrimaryDistanceEnabled ? GetTeapotDistance(TeapotHurryOnAvatar) : null;
+        set { if (value.HasValue) SetTeapotDistance(TeapotHurryOnAvatar, value.Value); }
+    }
+
+    [JsonIgnore]
+    public int? TeapotSecondaryDistance
+    {
+        get => TeapotSecondaryDistanceEnabled ? GetTeapotDistance(TeapotRelayAvatar) : null;
+        set { if (value.HasValue && TeapotSecondaryDistanceEnabled) SetTeapotDistance(TeapotRelayAvatar, value.Value); }
+    }
+
+    private bool IsOtherTeapotRole(string name) => TeapotHurryOnAvatar != name &&
+        (!TeapotEnabled || TeapotRelayAvatar != name);
+
+    [JsonIgnore]
+    public bool TeapotOtherMavuika => IsOtherTeapotRole("玛薇卡");
+    [JsonIgnore]
+    public bool TeapotOtherVaresa => IsOtherTeapotRole("瓦雷莎");
+    [JsonIgnore]
+    public bool TeapotOtherXilonen => IsOtherTeapotRole("希诺宁");
+    [JsonIgnore]
+    public bool TeapotOtherAnastasya => IsOtherTeapotRole("安娜丝塔夏");
+
     // 公版/新版赶路角色列表（UseNewHurrySystem == true）
     [JsonIgnore]
     public List<string> NewHurryOnAvatarList { get; } = ["","自动","玛薇卡","瓦雷莎","闲云","桑多涅","恰斯卡","流浪者","伊法","希诺宁","法尔伽","夜兰"];
 
     // 茶包版赶路角色列表（UseNewHurrySystem == false）
     [JsonIgnore]
-    public List<string> TeapotHurryOnAvatarList { get; } = ["","自动","玛薇卡","瓦雷莎","希诺宁"];
+    public List<string> TeapotHurryOnAvatarList { get; } = ["","自动","玛薇卡","瓦雷莎","希诺宁","安娜丝塔夏"];
+
+    public const string NoTeapotRelay = "不启用";
+
+    [JsonIgnore]
+    public List<string> TeapotRelayAvatarList => [NoTeapotRelay, .. TeapotHurryOnAvatarList.Where(name =>
+        !string.IsNullOrEmpty(name) && name != "自动" && name != TeapotHurryOnAvatar)];
+
+    [JsonIgnore]
+    public bool TeapotMavuikaSelected => TeapotHurryOnAvatar == "玛薇卡" ||
+        (!string.IsNullOrEmpty(TeapotHurryOnAvatar) && TeapotRelayAvatar == "玛薇卡") ||
+        TeapotHurryOnAvatar == "自动";
+
+    [JsonIgnore]
+    public bool TeapotAnastasyaSelected => !UseNewHurrySystem && !string.IsNullOrEmpty(TeapotHurryOnAvatar) &&
+        (TeapotHurryOnAvatar == "自动" || TeapotHurryOnAvatar == TeapotRelayDecisions.Anastasya || TeapotRelayAvatar == TeapotRelayDecisions.Anastasya);
 
     // 当前生效版本对应的角色列表（业务逻辑与 InitializeTravelMode 使用）
     [JsonIgnore]
@@ -201,7 +366,52 @@ public partial class PathingPartyConfig : ObservableObject, IJsonOnDeserialized
     // 茶包版记忆的赶路角色（方案 A：两个版本各记各的，切换时互不影响）。
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HurryOnAvatar))]
+    [NotifyPropertyChangedFor(nameof(TeapotRelayAvatarList))]
+    [NotifyPropertyChangedFor(nameof(TeapotMavuikaSelected))]
+    [NotifyPropertyChangedFor(nameof(TeapotAnastasyaSelected))]
+    [NotifyPropertyChangedFor(nameof(TeapotEnabled))]
+    [NotifyPropertyChangedFor(nameof(TeapotPrimaryDistanceEnabled))]
+    [NotifyPropertyChangedFor(nameof(TeapotSecondaryDistanceEnabled))]
+    [NotifyPropertyChangedFor(nameof(TeapotPrimaryDistance))]
+    [NotifyPropertyChangedFor(nameof(TeapotSecondaryDistance))]
+    [NotifyPropertyChangedFor(nameof(TeapotOtherMavuika))]
+    [NotifyPropertyChangedFor(nameof(TeapotOtherVaresa))]
+    [NotifyPropertyChangedFor(nameof(TeapotOtherXilonen))]
+    [NotifyPropertyChangedFor(nameof(TeapotOtherAnastasya))]
     private string _teapotHurryOnAvatar = "";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TeapotMavuikaSelected))]
+    [NotifyPropertyChangedFor(nameof(TeapotAnastasyaSelected))]
+    [NotifyPropertyChangedFor(nameof(TeapotSecondaryDistanceEnabled))]
+    [NotifyPropertyChangedFor(nameof(TeapotSecondaryDistance))]
+    [NotifyPropertyChangedFor(nameof(TeapotOtherMavuika))]
+    [NotifyPropertyChangedFor(nameof(TeapotOtherVaresa))]
+    [NotifyPropertyChangedFor(nameof(TeapotOtherXilonen))]
+    [NotifyPropertyChangedFor(nameof(TeapotOtherAnastasya))]
+    private string _teapotRelayAvatar = NoTeapotRelay;
+
+    // 安娜丝塔夏长 E 生效后的补充冲刺间隔（秒），0 表示仅在启动时冲刺。
+    [ObservableProperty]
+    private double _anastasyaSprintIntervalSeconds = TeapotRelayDecisions.DefaultAnastasyaSprintIntervalSeconds;
+
+    partial void OnAnastasyaSprintIntervalSecondsChanged(double value)
+    {
+        var normalized = TeapotRelayDecisions.NormalizeAnastasyaSprintInterval(value);
+        if (!value.Equals(normalized)) AnastasyaSprintIntervalSeconds = normalized;
+    }
+
+    partial void OnTeapotHurryOnAvatarChanged(string value)
+    {
+        if (string.IsNullOrEmpty(value) || value == TeapotRelayAvatar && value != NoTeapotRelay)
+            TeapotRelayAvatar = NoTeapotRelay;
+    }
+
+    partial void OnTeapotRelayAvatarChanged(string value)
+    {
+        if (!TeapotRelayAvatarList.Contains(value))
+            TeapotRelayAvatar = NoTeapotRelay;
+    }
 
     // 公版/新版记忆的赶路角色（方案 A：两个版本各记各的，切换时互不影响）。
     [ObservableProperty]
@@ -241,6 +451,7 @@ public partial class PathingPartyConfig : ObservableObject, IJsonOnDeserialized
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HurryOnAvatarList))]
     [NotifyPropertyChangedFor(nameof(HurryOnAvatar))]
+    [NotifyPropertyChangedFor(nameof(TeapotAnastasyaSelected))]
     private bool _useNewHurrySystem = false;
 
     // 旧配置迁移：历史版本只存单一 hurryOnAvatar 字段。反序列化完成后（此时 UseNewHurrySystem
@@ -253,6 +464,11 @@ public partial class PathingPartyConfig : ObservableObject, IJsonOnDeserialized
 
     void IJsonOnDeserialized.OnDeserialized()
     {
+        TeapotMavuikaDistance = _teapotMavuikaDistance ?? Distance;
+        TeapotVaresaDistance = _teapotVaresaDistance ?? Distance;
+        TeapotXilonenDistance = _teapotXilonenDistance ?? Distance;
+        TeapotAnastasyaDistance = _teapotAnastasyaDistance ?? Distance;
+
         if (!string.IsNullOrEmpty(LegacyHurryOnAvatar))
         {
             // 仅当目标版本记忆字段为空（未被新格式覆盖）时才迁移，避免覆盖新写入的值。
@@ -272,6 +488,7 @@ public partial class PathingPartyConfig : ObservableObject, IJsonOnDeserialized
             }
             LegacyHurryOnAvatar = null;
         }
+        if (!TeapotEnabled) TeapotRelayAvatar = NoTeapotRelay;
     }
 
     [ObservableProperty]

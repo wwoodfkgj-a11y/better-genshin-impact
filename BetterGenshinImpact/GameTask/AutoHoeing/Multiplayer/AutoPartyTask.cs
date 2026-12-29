@@ -1023,17 +1023,13 @@ public class AutoPartyTask
         await returnMain.Start(ct, token => WaitForResourceUpdateAsync(token));
         if (!await WaitForMainUi(ct, 10)) return null;
         // 访客不需要自动同意其他人进入自己的世界。
-        if (!await OpenCoOpScreen(ct, canAccept: (_, _) => false)) return null;
+        if (!await OpenCoOpScreen(ct, canAccept: (_, _) => false, purchasePurpose: "核对房主")) return null;
         try
         {
             await Delay(300, ct);
             using var frame = CaptureToRectArea();
             if (!IsCoOpScreen(frame)) return null;
-            var scale = TaskContext.Instance().SystemInfo.AssetScale;
-            var firstRowY = PlayerNameY1080P[0] - (PlayerNameY1080P[1] - PlayerNameY1080P[0]);
-            using var row = frame.DeriveCrop((int)(PlayerNameX * scale), (int)(firstRowY * scale),
-                (int)(PlayerNameW * scale), (int)(PlayerNameH * scale));
-            var name = OcrFactory.Paddle.Ocr(row.SrcMat)?.Trim();
+            var name = ReadFirstPlayerName(frame);
             var names = memberNames.Values.Where(value => !string.IsNullOrWhiteSpace(value)).ToArray();
             var roster = memberNames.Select(pair => (PlayerUid: pair.Key, PlayerName: pair.Value)).ToArray();
             if (WhitelistMatchDecisions.ConfirmBatchApplicant(name, names, [hostUid], roster)) return true;
@@ -1047,9 +1043,64 @@ public class AutoPartyTask
         }
     }
 
+    private static string? ReadFirstPlayerName(ImageRegion frame)
+    {
+        var scale = TaskContext.Instance().SystemInfo.AssetScale;
+        var firstRowY = PlayerNameY1080P[0] - (PlayerNameY1080P[1] - PlayerNameY1080P[0]);
+        using var row = frame.DeriveCrop((int)(PlayerNameX * scale), (int)(firstRowY * scale),
+            (int)(PlayerNameW * scale), (int)(PlayerNameH * scale));
+        return OcrFactory.Paddle.Ocr(row.SrcMat)?.Trim();
+    }
+
+    // 仅在已确认单人世界时取 F2 首行昵称供放人使用，UID 始终由游戏内复制读取。
+    internal async Task<string?> ReadSoloNicknameAsync(CancellationToken ct)
+    {
+        var returnMain = new BetterGenshinImpact.GameTask.Common.Job.ReturnMainUiTask();
+        if (!await WaitForMainUi(ct, 10)) return null;
+        try
+        {
+            if (!await OpenCoOpScreen(ct, canAccept: (_, _) => false, purchasePurpose: "读取游戏昵称")) return null;
+            await Delay(300, ct);
+            using var frame = CaptureToRectArea();
+            return IsCoOpScreen(frame) ? ReadFirstPlayerName(frame) : null;
+        }
+        finally
+        {
+            ct.ThrowIfCancellationRequested();
+            await returnMain.Start(ct, token => WaitForResourceUpdateAsync(token));
+        }
+    }
+
+    // F1 和 F2 共用相同的画面门。切换中的旧 HUD 或仍有确认弹窗时不发送下一次菜单输入。
+    internal Task<bool> TrySendPurchaseMenuActionAsync(GIActions action, CancellationToken ct, Func<Task<bool>>? canSend = null)
+        => TrySendPurchaseMenuActionAsync(() =>
+        {
+            using var frame = CaptureToRectArea();
+            using var popup = frame.Find(ConfirmBtnRo);
+            return (Bv.IsInMainUi(frame) && !popup.IsExist(), frame.CaptureFrameIdentity);
+        }, () => InputHub.Foreground.SimulateAction(action), Delay, ct, canSend);
+
+    internal static async Task<bool> TrySendPurchaseMenuActionAsync(
+        Func<(bool MainUi, long? FrameIdentity)> observe, Action send,
+        Func<int, CancellationToken, Task> delay, CancellationToken ct, Func<Task<bool>>? canSend = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var first = observe();
+        if (!first.MainUi) return false;
+        await delay(500, ct);
+        ct.ThrowIfCancellationRequested();
+        var second = observe();
+        if (!second.MainUi || first.FrameIdentity.HasValue && first.FrameIdentity == second.FrameIdentity)
+            return false;
+        if (canSend != null && !await canSend()) return false;
+        ct.ThrowIfCancellationRequested();
+        send();
+        return true;
+    }
+
     /// <summary>打开 F2 多人游戏界面，重试 3 次。每次重试间隙检测申请弹窗并处理。</summary>
     private async Task<bool> OpenCoOpScreen(CancellationToken ct, string[]? whitelist = null,
-        Func<string, Mat?, bool>? canAccept = null)
+        Func<string, Mat?, bool>? canAccept = null, string? purchasePurpose = null)
     {
         for (int i = 0; i < 3; i++)
         {
@@ -1059,7 +1110,24 @@ public class AutoPartyTask
                 if (IsCoOpScreen(current)) return true;
                 if (!Bv.IsInMainUi(current) && !await WaitForMainUi(ct, 10)) return false;
             }
-            InputHub.Foreground.SimulateAction(GIActions.OpenCoOpScreen);
+            if (purchasePurpose != null)
+            {
+                using (var beforeKey = CaptureToRectArea())
+                {
+                    if (!Bv.IsInMainUi(beforeKey))
+                    {
+                        using var popup = beforeKey.Find(ConfirmBtnRo);
+                        if (!popup.IsExist() && IsCoOpScreen(beforeKey)) return true;
+                    }
+                }
+                if (!await TrySendPurchaseMenuActionAsync(GIActions.OpenCoOpScreen, ct))
+                {
+                    _logger.LogInformation("[狗粮团购] {Purpose}：主界面未稳定，本次跳过 F2", purchasePurpose);
+                    return false;
+                }
+                _logger.LogInformation("[狗粮团购] {Purpose}：已确认主界面，发送 F2（第 {Attempt} 次）", purchasePurpose, i + 1);
+            }
+            else InputHub.Foreground.SimulateAction(GIActions.OpenCoOpScreen);
             await Delay(1500, ct);
 
             // 更新画面不属于 F2；更新后用新截图重新确认。
@@ -1558,7 +1626,9 @@ public class AutoPartyTask
     /// 操作：确保在主界面 → 打开 F2 → 点击"离开队伍"坐标(1600,1020) → 等待加载回到自己世界
     /// 持续重试直到成功回到自己世界或超时
     /// </summary>
-    public async Task<bool> LeaveWorldAsync(CancellationToken ct)
+    public Task<bool> LeaveWorldAsync(CancellationToken ct) => LeaveWorldAsync(ct, releasingPlaceholder: false);
+
+    internal async Task<bool> LeaveWorldAsync(CancellationToken ct, bool releasingPlaceholder)
     {
         _logger.LogInformation("[自动组队] 开始退出多人游戏，回到自己的世界");
 
@@ -1569,7 +1639,11 @@ public class AutoPartyTask
             _logger.LogInformation("[自动组队] 退出尝试 {Attempt}/5", attempt);
 
             // 确保在主界面
-            try { await new BetterGenshinImpact.GameTask.Common.Job.ReturnMainUiTask().Start(ct, token => WaitForResourceUpdateAsync(token)); }
+            var returnMain = new BetterGenshinImpact.GameTask.Common.Job.ReturnMainUiTask
+            {
+                BeforeInput = releasingPlaceholder ? () => _logger.LogInformation("[狗粮团购] 释放占位：执行返回主界面操作（关闭节能界面）") : null
+            };
+            try { await returnMain.Start(ct, token => WaitForResourceUpdateAsync(token)); }
             catch (OperationCanceledException) { throw; }
             catch (GameResourceUpdateTimeoutException) { throw; }
             catch { /* 忽略 */ }
@@ -1592,7 +1666,7 @@ public class AutoPartyTask
             }
 
             // 打开 F2
-            if (!await OpenCoOpScreen(ct))
+            if (!await OpenCoOpScreen(ct, purchasePurpose: releasingPlaceholder ? "释放占位" : null))
             {
                 _logger.LogWarning("[自动组队] 打开 F2 失败，重试");
                 await Delay(1000, ct);

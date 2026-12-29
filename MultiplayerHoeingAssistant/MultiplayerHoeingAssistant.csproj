@@ -116,6 +116,7 @@
     <Compile Include="..\BgiCoordinatorServer\Models\DesktopControlContracts.cs" Link="Models\DesktopControlContracts.cs" />
     <Compile Include="..\BgiCoordinatorServer\Models\ArtifactsGroupPurchaseWire.cs" Link="Models\ArtifactsGroupPurchaseWire.cs" />
     <Compile Include="..\BgiCoordinatorServer\Models\PotRoomWire.cs" Link="Models\PotRoomWire.cs" />
+    <Compile Include="..\BgiCoordinatorServer\Models\RoomExecutionWire.cs" Link="Models\RoomExecutionWire.cs" />
     <Compile Include="..\BgiCoordinatorServer\Models\HostLaunchContracts.cs" Link="Models\HostLaunchContracts.cs" />
     <Compile Include="..\Mistletoe.Shared\ContinuousCliCommandRelay.cs" Link="Services\Shared\ContinuousCliCommandRelay.cs" />
     <Compile Include="..\Mistletoe.Shared\CoordinatedStopSignal.cs" Link="Services\Shared\CoordinatedStopSignal.cs" />
@@ -167,6 +168,8 @@
     <EmbeddedResource Include="..\BgiCoordinatorServer\wwwroot\mistletoe-composition.js" LogicalName="LocalBrowser/mistletoe-composition.js" />
     <EmbeddedResource Include="..\BgiCoordinatorServer\wwwroot\mistletoe-web.js" LogicalName="LocalBrowser/mistletoe-web.js" />
     <EmbeddedResource Include="..\BgiCoordinatorServer\wwwroot\mistletoe-web.css" LogicalName="LocalBrowser/mistletoe-web.css" />
+    <Compile Include="..\BgiCoordinatorServer\Models\MemberAvatar.cs" Link="Models\MemberAvatar.cs" />
+    <EmbeddedResource Include="..\BgiCoordinatorServer\wwwroot\gengdi-avatars\catalog.json" LogicalName="MemberAvatars/catalog.json" />
     <EmbeddedResource Include="..\BgiCoordinatorServer\wwwroot\gengdi-avatars\*.png" LogicalName="LocalBrowser/gengdi-avatars/%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

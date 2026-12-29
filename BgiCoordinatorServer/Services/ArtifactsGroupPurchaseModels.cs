@@ -24,6 +24,7 @@ public enum ArtifactsGroupPurchaseEvent
     HostReady,
     HolderPositioned,
     HolderRecovering,
+    HolderFailed,
     HolderExitedWorld,
     HostReachedRegion,
     RegionHandoffComplete,
@@ -107,6 +108,10 @@ public sealed record ArtifactsGroupPurchaseRetry(bool RunWaitingTask, bool RunCo
 public sealed record ArtifactsGroupPurchaseHolderSnapshot(string Uid)
 {
     public bool Registered { get; init; }
+    // 已收到当前执行端的有效报名请求，但还在核对控制房回执/登记号。
+    // 仅供等待恢复判断，不作为正式报名或占位的证据。
+    public int PendingRegistrationGeneration { get; init; }
+    public string? PendingRegistrationSource { get; init; }
     public bool Available { get; init; }
     public bool DeferForManualWork { get; init; }
     public bool Dispatched { get; init; }
@@ -137,6 +142,8 @@ public sealed record ArtifactsGroupPurchasePositionSnapshot(string Uid)
     public bool HandedOff { get; init; }
     public bool Invalidated { get; init; }
     public bool PhysicallyReleased { get; init; }
+    // 同一轮启动前/入世失败的自动重试次数。超过上限才隔离该区域。
+    public int AutomaticRetryCount { get; init; }
     public DateTime? RecoveryWaitStarted { get; init; }
     public DateTime? RecoveryDeadline { get; init; }
 }
@@ -158,6 +165,8 @@ public sealed record ArtifactsGroupPurchaseSnapshot
     public string BatchId { get; init; } = "";
     public bool Started => BatchId.Length > 0;
     public bool Ended { get; init; }
+    // 新执行端支持核对原派工后，已受理的成员短暂丢失回执/执行环境不能导致整轮轮候作废。
+    public bool RetainAcceptedWork { get; init; }
     public string ClosingReason { get; init; } = "";
     public ArtifactsGroupPurchaseWaitSettings Waits { get; init; } = new();
     public IReadOnlyList<ArtifactsGroupPurchaseMainSnapshot> Mains { get; init; } = [];

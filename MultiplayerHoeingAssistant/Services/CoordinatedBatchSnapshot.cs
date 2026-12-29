@@ -27,6 +27,8 @@ public sealed record CoordinatedBatchSnapshot(string BatchId, int Generation, in
     public bool UseCompletionActions { get; init; }
     public bool CleanupComplete { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExecutionRulesJson { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? RestartProof { get; init; }
 
     /// <summary>执行端冻结完整本机策略后，与受理的动作核对；不得从 Start 摘要重建房间配置。</summary>
@@ -106,6 +108,7 @@ public sealed record CoordinatedHoeingMember(string Uid, string Stage, string Re
 public sealed record CoordinatedBatchResetResult
 {
     public string ResetId { get; init; } = "";
+    public bool OnlineAfterReset { get; init; }
     public bool Found { get; init; }
     public string BatchId { get; init; } = "";
     public int Generation { get; init; }

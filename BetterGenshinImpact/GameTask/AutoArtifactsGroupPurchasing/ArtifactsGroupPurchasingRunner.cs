@@ -471,6 +471,8 @@ internal sealed class ArtifactsGroupPurchasingRunner(
                 {
                     if (observation.CollectionTimedOut && !wasPositioned) Incomplete("集合超时，未完成占位");
                     if (local?.RegionInvalid == true) Incomplete("已到位后实际离开目标世界，区域失效");
+                    logger.LogInformation("[狗粮团购] 本轮 {Round} 席位 {Seat} 收到释放状态，停止 F1 节能和占位复验",
+                        context.RoundId, _seat);
                     await ReleasePlaceholderAsync(ct);
                     return;
                 }
@@ -530,7 +532,8 @@ internal sealed class ArtifactsGroupPurchasingRunner(
             lastObservedSeat = actual;
             if (!verifiedHost)
             {
-                var verified = await game.VerifyHostAsync(ct);
+                var verified = await VerifyPlaceholderHostAsync();
+                if (release != null) continue;
                 if (verified != true)
                 {
                     await ReportUnconfirmedPositionAsync("尚未核对到本轮目标房主");
@@ -631,15 +634,24 @@ internal sealed class ArtifactsGroupPurchasingRunner(
                 await PauseAsync(ct);
                 continue;
             }
-            if (positioned && await game.ObserveSeatAsync(ct) is >= 2 and <= 4 && await game.VerifyHostAsync(ct) == true
-                && await game.IsAtAsync(anchor, ct) == true)
+            if (positioned && await game.ObserveSeatAsync(ct) is >= 2 and <= 4
+                && await VerifyPlaceholderHostAsync() == true && await game.IsAtAsync(anchor, ct) == true)
             {
                 wasPositioned = true;
                 await RestAtPositionAsync();
                 continue;
             }
+            if (release != null) continue;
             await ReportUnconfirmedPositionAsync("占位终点尚未确认");
             await PauseAsync(ct);
+        }
+
+        async Task<bool?> VerifyPlaceholderHostAsync()
+        {
+            if (await ReadAsync(ct) is { } before && ObserveRelease(before)) return null;
+            var (verified, interrupted) = await ObserveDuringAsync(game.VerifyHostAsync, ObserveRelease, ct);
+            if (interrupted || await ReadAsync(ct) is { } after && ObserveRelease(after)) return null;
+            return verified;
         }
 
         Task ReportUnconfirmedPositionAsync(string reason) => ReportAsync(
@@ -647,14 +659,47 @@ internal sealed class ArtifactsGroupPurchasingRunner(
 
         async Task RestAtPositionAsync()
         {
-            await ReportAsync(ArtifactsGroupPurchasingPhase.Positioned, ct, observedAfterUtc: observedAfterUtc);
             repairingPosition = false;
             verifiedHost = false; // 同一席位也可能已经换世界，下一次站位报告必须重新核对。
-            ct.ThrowIfCancellationRequested();
-            if (await game.OpenHandbookForRestAsync(ct))
-                // 给关书、复验房主和位置、助手同步留出时间，避免上一份驻留观察过期。
-                nextStandingCheckAt = Environment.TickCount64 + 5_000;
+            var checkAt = Environment.TickCount64 + 7_000;
+            var report = new ArtifactsGroupPurchasingReport(ArtifactsGroupPurchasingPhase.Positioned, _seat,
+                Visit: _visit, ObservedAfterUtc: observedAfterUtc);
+            var (confirmed, interrupted) = await ObserveDuringAsync(ConfirmStandingAsync, ObserveRelease, ct);
+            if (interrupted) return;
+            var latest = await ReadAsync(ct);
+            if (latest != null && ObserveRelease(latest)) return;
+            if (confirmed && CanRest(latest))
+            {
+                // 确认晚到时继续在主界面驻留，避免刚开 F1 就立即关书进行下一次 F2 复验。
+                // 预留两帧确认、开书动画和至少一个完整的协调状态轮询。
+                if (checkAt - Environment.TickCount64 < 3_500 || await game.OpenHandbookForRestAsync(CanOpenNowAsync, ct))
+                    nextStandingCheckAt = checkAt;
+                if (release != null) return;
+            }
             await PauseAsync(ct);
+
+            bool CanRest(ArtifactsGroupPurchasingSnapshot? current) => current is { HostReady: true }
+                && Member(current, context.LocalUid) is { Phase: ArtifactsGroupPurchasingPhase.Positioned } member
+                && member.Seat == _seat && (member.Visit == 0 || member.Visit == _visit);
+
+            async Task<bool> CanOpenNowAsync()
+            {
+                var current = await ReadAsync(ct);
+                if (current != null && ObserveRelease(current)) return false;
+                return CanRest(current) && checkAt - Environment.TickCount64 >= 2_700;
+            }
+
+            async Task<bool> ConfirmStandingAsync(CancellationToken token)
+            {
+                // 等待期间不按 F1，超时后照常复验站位，避免断线使占位停止。
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+                budget.CancelAfter(TimeSpan.FromSeconds(7));
+                try { return await channel.CheckpointAsync(context, report, budget.Token); }
+                catch (OperationCanceledException) when (budget.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    return false;
+                }
+            }
         }
 
         // 中断子任务后下一次通信可能暂不可读，已收到的释放事实不能丢。

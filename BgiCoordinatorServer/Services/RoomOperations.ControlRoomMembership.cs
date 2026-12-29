@@ -24,7 +24,8 @@ public sealed partial class RoomOperations
         _controlConnectionGates[StringComparer.Ordinal.GetHashCode(connectionId) & 63];
 
     public ControlRoomCreateResult CreateControlRoom(GatewayHandlerContext ctx, string password, string playerUid,
-        IReadOnlyList<string> allowedUids, string ownerPublicKey = "", Dictionary<string, string>? gameNicknames = null, string? roomType = null)
+        IReadOnlyList<string> allowedUids, string ownerPublicKey = "", Dictionary<string, string>? gameNicknames = null, string? roomType = null,
+        Mistletoe.Shared.ChuanSanRoomSettings? chuanSanSettings = null)
     {
         try
         {
@@ -34,7 +35,7 @@ public sealed partial class RoomOperations
                     && (session.Stage != ControlRoomStage.Ready || session.PlayerUid != playerUid
                         || !IsInControlRoomOrRemote(ctx, session.Group)))
                     return new(false, Reason: "当前连接身份不能登记房间");
-                var result = _controlRoomAuth.Create(password, playerUid, allowedUids, ownerPublicKey, gameNicknames, roomType);
+                var result = _controlRoomAuth.Create(password, playerUid, allowedUids, ownerPublicKey, gameNicknames, roomType, chuanSanSettings);
                 if (result.Rebuilt) RetirePurchaseRoom("CTRL_" + result.RoomCode);
                 return result;
             }
@@ -262,6 +263,7 @@ public sealed partial class RoomOperations
                 {
                     if (!session.Observer && _roomManager.GetUidByConnectionId(group, ctx.ConnectionId) == session.PlayerUid)
                     {
+                        var settledMainIntent = false;
                         // 与房间停止和重置共用批次锁，核对最后一次团购同步后是否撤销了自动离房。
                         if (purchaseCompletionGeneration > 0)
                         {
@@ -277,6 +279,24 @@ public sealed partial class RoomOperations
                                     && (owner.InstanceId.Length > 0 ? owner.InstanceId != session.ClientInstanceId
                                         : owner.ConnectionId != ctx.ConnectionId))
                                 return new(false, Reason: "原团购后继已被新任务、停止或重置取代", PurchaseCompletionStopped: true);
+
+                            // 其他主号仍在跑时，本人的原上线登记可能尚未清除。只允许同一执行端带着
+                            // 已结清的这一代离房，由 DetachControlRoomMember 一并解除，不撤回新报名。
+                            if (purchase.Recovery.CompletionGenerations.GetValueOrDefault(session.PlayerUid) == purchaseCompletionGeneration
+                                && purchase.State.Snapshot().Mains.Any(m => m.Uid == session.PlayerUid && m.Participating
+                                    && m.Phase == ArtifactsGroupPurchaseMainPhase.Settled && m.CompletionActionRequested
+                                    && m.RetryAfterRelease == null && !m.ResumeAfterRelease && !m.ResetAfterRelease))
+                            {
+                                var online = _roomManager.GetControlRoomPlayers(group).Where(p => p.Online && p.PlayerUid == session.PlayerUid).ToArray();
+                                settledMainIntent = online is [var main] && main.ConnectionId == ctx.ConnectionId
+                                    && SamePurchaseSource(purchase, main) && HasPurchaseReceipt(group, main, purchaseCompletionGeneration, _roomManager.ControlUtcNow);
+                            }
+                        }
+                        if (ChuanSanBusy(group))
+                        {
+                            if (withdrawOnlineIntent || bgiPrioritySwitch) StopChuanSan(group, [session.PlayerUid]);
+                            if (GetChuanSan(roomCode).Seats.ContainsKey(session.PlayerUid))
+                                return new(false, true, "正在核对传三原作业退出和退队");
                         }
                         if (IsPotRoom(group))
                         {
@@ -287,7 +307,8 @@ public sealed partial class RoomOperations
                         }
                         if (HasUnsettledControlRoomBatch(group, session.PlayerUid))
                             return new(false, true, "本机在原房间的联机批次仍在执行或收尾");
-                        if (!withdrawOnlineIntent && _roomManager.HasLiveOnlineIntent(group, session.PlayerUid, _roomManager.ControlUtcNow))
+                        if (!withdrawOnlineIntent && !settledMainIntent
+                            && _roomManager.HasLiveOnlineIntent(group, session.PlayerUid, _roomManager.ControlUtcNow))
                             return new(false, true, "本机在原房间的上线意图仍在等待开批");
                         // 只等本人的原作业退出及必要的退队证明，保留原连接以补交离房前丢失的终态。
                         if ((withdrawOnlineIntent || bgiPrioritySwitch) && IsPurchaseRoom(group)
@@ -308,10 +329,11 @@ public sealed partial class RoomOperations
                         }
                         if (bgiPrioritySwitch && _controlBatches.TryGetValue(group, out var batch))
                             batch.RecordBgiRoomDeparture(session.PlayerUid, session.ClientInstanceId);
-                        if ((withdrawOnlineIntent || bgiPrioritySwitch) && IsPurchaseRoom(group))
+                        if (!settledMainIntent && (withdrawOnlineIntent || bgiPrioritySwitch) && IsPurchaseRoom(group))
                             WithdrawPurchaseMember(group, ctx.ConnectionId);
                     }
-                    // Removing this connection also disarms its waiting intent under the batch admission lock.
+                    // 成功的明确离房撤回原执行端的稳定候场；网络断开另走保留请求的断线入口。
+                    _roomManager.WithdrawRecoverableOnlineForConnection(group, ctx.ConnectionId);
                     DetachControlRoomMember(group, ctx.ConnectionId);
                 }
                 session.Stage = ControlRoomStage.Leaving;

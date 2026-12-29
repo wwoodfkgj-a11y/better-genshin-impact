@@ -22,10 +22,13 @@ internal interface IRoomSpectatorSession : IAsyncDisposable
     void ForceReconnect();
     Task<bool> SendRemoteCommandAsync(RemoteCommand command);
     Task<bool> ClearOnlineHistoryAsync(string targetUid);
+    bool SupportsMemberAvatars => false;
+    Task SetMemberAvatarAsync(string targetUid, string id, byte[]? pixels, string? ring)
+        => Task.FromException(new InvalidOperationException("当前房间尚不支持头像同步"));
     Task<CoordinatedBatchSnapshot?> GetCurrentCoordinatedBatchAsync(CancellationToken ct = default);
     Task<CoordinatedBatchResetResult?> ResetCoordinatedBatchAsync(
         string resetId, IReadOnlyList<string> requestedTargets,
-        int? expectedGeneration = null, string? expectedBatchId = null, CancellationToken ct = default);
+        int? expectedGeneration = null, string? expectedBatchId = null, CancellationToken ct = default, bool onlineAfterReset = false);
 }
 
 /// <summary>
@@ -277,6 +280,14 @@ internal sealed class RoomSpectatorSession : IRoomSpectatorSession
         return true;
     }
 
+    public bool SupportsMemberAvatars => GetReadyClient()?.SupportsMemberAvatars == true;
+
+    public Task SetMemberAvatarAsync(string targetUid, string id, byte[]? pixels, string? ring)
+    {
+        var client = GetReadyClient() ?? throw new InvalidOperationException("原房间连接已断开");
+        return client.SetMemberAvatarAsync(RoomCode, targetUid, id, pixels, ring);
+    }
+
     public async Task<bool> ClearOnlineHistoryAsync(string targetUid)
     {
         var client = GetReadyClient();
@@ -294,11 +305,11 @@ internal sealed class RoomSpectatorSession : IRoomSpectatorSession
 
     public async Task<CoordinatedBatchResetResult?> ResetCoordinatedBatchAsync(
         string resetId, IReadOnlyList<string> requestedTargets,
-        int? expectedGeneration = null, string? expectedBatchId = null, CancellationToken ct = default)
+        int? expectedGeneration = null, string? expectedBatchId = null, CancellationToken ct = default, bool onlineAfterReset = false)
     {
         var client = GetReadyClient();
         if (client is null || !client.IsConnected) return null;
-        return await client.ResetCoordinatedBatchAsync(resetId, requestedTargets, expectedGeneration, expectedBatchId, ct)
+        return await client.ResetCoordinatedBatchAsync(resetId, requestedTargets, expectedGeneration, expectedBatchId, ct, onlineAfterReset)
             .ConfigureAwait(false);
     }
 

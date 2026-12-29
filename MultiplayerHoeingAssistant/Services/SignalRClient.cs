@@ -172,6 +172,20 @@ public partial class SignalRClient : IAsyncDisposable
     public Action<string>? OnLog { get; set; }
 
     public bool IsConnected => _gateway?.IsConnected == true;
+    internal bool SupportsMemberAvatars => _gateway?.ServerCapabilities.Contains(BgiCoordinatorServer.Models.MemberAvatarCatalog.Capability, StringComparer.Ordinal) == true;
+
+    internal async Task SetMemberAvatarAsync(string roomCode, string uid, string id, byte[]? pixels, string? ring)
+    {
+        if (!IsControlRoomReady || _roomCode != roomCode || !SupportsMemberAvatars)
+            throw new InvalidOperationException("当前房间连接未就绪，或协调服务器尚不支持头像同步");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_connectionLifetime.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var response = await _gateway!.InvokeCommandAsync(BgiCoordinatorServer.Models.MemberAvatarCatalog.SetOperation,
+            new { roomCode, targetUid = uid, id, pixels, ring }, ct: timeout.Token);
+        if (response.Payload?["success"]?.GetValue<bool>() != true)
+            throw new InvalidOperationException(response.Get<string>("reason") ?? "服务器未确认头像保存");
+    }
+
     public bool SupportsStateContinuation => _gateway?.ServerCapabilities.Contains("hoeing.stateContinuation.v1", StringComparer.Ordinal) == true;
     public bool SupportsCoordinatedStart => _gateway?.ServerCapabilities.Contains("hoeing.start.v2", StringComparer.Ordinal) == true;
     public bool SupportsLocalTaskFailure => _gateway?.ServerCapabilities.Contains(GatewayProtocol.LocalTaskFailureCapability, StringComparer.Ordinal) == true;
@@ -251,11 +265,17 @@ public partial class SignalRClient : IAsyncDisposable
     }
 
     internal async Task<bool> HasCurrentPurchaseSessionAsync(CancellationToken ct)
+        => await ReadConfirmedRoomSnapshotAsync(_playerUid, _clientInstanceId, ct) is not null;
+
+    // 仅认可本次连接的全量快照。按 UID 返回的 joined 不能区分另一个执行实例。
+    internal async Task<ControlRoomPlayersUpdate?> ReadConfirmedRoomSnapshotAsync(string uid, string instance, CancellationToken ct)
     {
         var connection = _gateway?.ConnectionId;
+        var context = DesktopControlContext;
         var snapshot = await ReadRoomSnapshotAsync(ct);
-        return IsControlRoomReady && _gateway?.ConnectionId == connection
-            && PurchaseSessionPresent(snapshot, connection, _playerUid, _clientInstanceId) == true;
+        return IsControlRoomReady && _gateway?.ConnectionId == connection && DesktopControlContext == context
+            && _playerUid == uid && _clientInstanceId == instance
+            && PurchaseSessionPresent(snapshot, connection, uid, instance) == true ? snapshot : null;
     }
 
     internal async Task<ControlRoomPlayersUpdate> ConfirmPurchaseRoomSwitchAsync(ControlStatus status, Action verify,
@@ -333,6 +353,16 @@ public partial class SignalRClient : IAsyncDisposable
             new { roomCode = _roomCode, generation }, ct: ct);
         return ReferenceEquals(gateway, _gateway) && IsControlRoomReady && DesktopControlContext == originalContext
             ? receipt.Payload?["accepted"]?.GetValue<bool>() : null;
+    }
+
+    internal async Task<(string? State, string? ServerEpoch)> ReadRecoverableOnlineStateAsync(int generation, CancellationToken ct)
+    {
+        if (_gateway is not { } gateway || !IsControlRoomReady || _awaitingRoomSwitchCommit) return default;
+        var context = DesktopControlContext;
+        var receipt = await gateway.QueryAsync(GatewayProtocol.Names.ControlOnlineReceipt,
+            new { roomCode = _roomCode, generation }, ct: ct);
+        return ReferenceEquals(gateway, _gateway) && IsControlRoomReady && DesktopControlContext == context
+            ? (receipt.Payload?["recoverableState"]?.GetValue<string>(), receipt.Payload?["recoveryEpoch"]?.GetValue<string>()) : default;
     }
 
     internal virtual async Task<ControlRoomPlayersUpdate> ConfirmRoomSwitchAsync(ControlStatus status, CancellationToken ct)
@@ -696,6 +726,13 @@ public partial class SignalRClient : IAsyncDisposable
                     if (!_isRemote && IsControlRoomReady && env.RoomCode == _roomCode)
                         ReceiveUuRequest(env);
                     break;
+                case "execution.settings.changed":
+                    if (IsControlRoomReady && env.GetString("roomCode") == _roomCode) MemberSettingsReceived?.Invoke(env);
+                    break;
+                case "execution.member.requested":
+                case "execution.member.result":
+                    if (IsControlRoomReady && env.RoomCode == _roomCode) MemberSettingsReceived?.Invoke(env);
+                    break;
                 case "bgi.update.requested":
                     if (!_isRemote && IsControlRoomReady && env.RoomCode == _roomCode)
                         OnRoomBgiUpdateRequested?.Invoke(env);
@@ -982,20 +1019,22 @@ public partial class SignalRClient : IAsyncDisposable
 
     public async Task<CoordinatedBatchResetResult> ResetCoordinatedBatchAsync(
         string resetId, IReadOnlyList<string> targetUids, int? expectedGeneration = null,
-        string? expectedBatchId = null, CancellationToken ct = default)
+        string? expectedBatchId = null, CancellationToken ct = default, bool onlineAfterReset = false)
     {
         if (_gateway?.IsConnected != true) throw new InvalidOperationException("控制房间连接不可用");
         var response = await _gateway.InvokeCommandAsync(GatewayProtocol.Names.ControlBatchReset,
-            new { resetId, targetUids, expectedGeneration, expectedBatchId }, ct: ct);
+            new { resetId, targetUids, expectedGeneration, expectedBatchId, onlineAfterReset }, ct: ct);
         return response.DeserializePayload<CoordinatedBatchResetResult>()
             ?? throw new InvalidOperationException("重置状态响应为空");
     }
 
     public async Task SendRemoteCommandAsync(RemoteCommand command)
     {
-        if (_gateway == null || _retired || _awaitingRoomSwitchCommit
+        var memberSwitch = command.Params?.ContainsKey(TaskPolicySyncService.MemberRoomSwitchField) == true;
+        if (_gateway == null || _retired || _awaitingRoomSwitchCommit || memberSwitch && !IsControlRoomReady
             || !string.IsNullOrEmpty(command.RoomCode) && command.RoomCode != _roomCode)
         {
+            if (memberSwitch) throw new ControlChannelUnavailableException("成员切房通道不可用");
             if (command.Cmd == "reset_state") throw new ControlChannelUnavailableException("重置目标房间连接不可用");
             return;
         }
@@ -1007,7 +1046,7 @@ public partial class SignalRClient : IAsyncDisposable
         catch (Exception ex)
         {
             // 重置调用方会核对投递和执行结果，不能吞掉明确的发送失败。
-            if (command.Cmd == "reset_state") throw;
+            if (command.Cmd == "reset_state" || memberSwitch) throw;
             // 其余调用方多在 async void 事件处理器里，仅记日志。
             OnLog?.Invoke($"[探针助手] SendRemoteCommand({command.Cmd}) 调用失败: " + ex.Message);
         }
@@ -1095,6 +1134,18 @@ public partial class SignalRClient : IAsyncDisposable
         }
     }
 
+    internal bool SupportsChuanSan => _gateway?.ServerCapabilities.Contains(Mistletoe.Shared.ChuanSanPlan.Capability, StringComparer.Ordinal) == true;
+
+    internal async Task<Mistletoe.Shared.ChuanSanReply?> SyncChuanSanAsync(Mistletoe.Shared.ChuanSanRequest request, CancellationToken ct)
+    {
+        if (!SupportsChuanSan || _gateway is not { IsConnected: true } gateway || !IsControlRoomReady || request.RoomCode != _roomCode)
+            return null;
+        var context = DesktopControlContext;
+        var reply = await gateway.InvokeCommandAsync("control.chuansan.sync", new { request }, ct: ct);
+        return ReferenceEquals(gateway, _gateway) && context == DesktopControlContext && IsControlRoomReady
+            ? reply.DeserializePayload<Mistletoe.Shared.ChuanSanReply>() : null;
+    }
+
     internal bool SupportsPot => _gateway?.ServerCapabilities.Contains("pot.v1", StringComparer.Ordinal) == true;
 
     internal async Task<Mistletoe.Shared.PotSyncReply?> SyncPotAsync(Mistletoe.Shared.PotSyncRequest request,
@@ -1162,20 +1213,33 @@ public partial class SignalRClient : IAsyncDisposable
     /// <summary>上报上线事件（带 generation 代序号，供服务端状态机边沿检测）。
     /// 返回 false = 事件未送达服务端（网关未就绪/未连接/调用失败），调用方据此挂起待补报——
     /// 此前静默丢弃是"命令上线偶发不上线"的根因之一（失败后客户端已自认已上线，不再重试）。</summary>
-    public async Task<bool> ReportOnlineEventAsync(int generation, bool isOnlineReady)
+    public async Task<bool> ReportOnlineEventAsync(int generation, bool isOnlineReady, Func<bool>? stillCurrent = null,
+        Func<bool>? beforeWriting = null, long? intentTimestamp = null, CancellationToken ct = default)
     {
-        if (_gateway == null) return false;
-        if (!_gateway.IsConnected)
+        var gateway = _gateway;
+        var room = _roomCode;
+        var connectionId = gateway?.ConnectionId;
+        if (gateway == null || connectionId == null || stillCurrent?.Invoke() == false) return false;
+        if (!gateway.IsConnected)
         {
             OnLog?.Invoke($"ReportOnlineEventAsync 跳过: 连接未就绪（State={_gateway.ConnectionState?.ToString() ?? "null"}）");
             return false;
         }
         try
         {
-            if (PrepareArtifactsPurchaseOnline is { } prepare && !await prepare(this, generation, isOnlineReady, CancellationToken.None))
+            if (PrepareArtifactsPurchaseOnline is { } prepare && !await prepare(this, generation, isOnlineReady, ct))
                 return false;
-            var reply = await _gateway.InvokeCommandAsync(GatewayProtocol.Names.ControlReportOnlineEvent,
-                new { roomCode = _roomCode, generation, isOnlineReady });
+            ct.ThrowIfCancellationRequested();
+            // 预登记期间可能收到人工停止或切房；只在原请求和连接仍有效时发送。
+            if (stillCurrent?.Invoke() == false || !ReferenceEquals(gateway, _gateway)
+                || connectionId != gateway.ConnectionId || room != _roomCode || beforeWriting?.Invoke() == false) return false;
+            if (stillCurrent?.Invoke() == false || !ReferenceEquals(gateway, _gateway)
+                || connectionId != gateway.ConnectionId || room != _roomCode) return false;
+            var age = intentTimestamp is > 0 && intentTimestamp <= System.Diagnostics.Stopwatch.GetTimestamp()
+                ? (long?)System.Diagnostics.Stopwatch.GetElapsedTime(intentTimestamp.Value).TotalMilliseconds : null;
+            var reply = await gateway.InvokeCommandAsync(GatewayProtocol.Names.ControlReportOnlineEvent,
+                new { roomCode = room, generation, isOnlineReady, expectedConnectionId = connectionId,
+                    recoverableIntent = beforeWriting != null, intentAgeMilliseconds = age }, ct: ct);
             return reply.Payload?["success"]?.GetValue<bool>() ?? reply.Payload?["ack"]?.GetValue<bool>() == true;
         }
         catch (Exception ex)

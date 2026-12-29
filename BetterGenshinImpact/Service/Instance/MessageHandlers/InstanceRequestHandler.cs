@@ -647,6 +647,9 @@ internal sealed class InstanceRequestHandler
                 BgiTaskCoordinator.Instance.StopAll();
             var cancellationContext = BetterGenshinImpact.Core.Script.CancellationContext.Instance;
             cancellationContext.ManualCancel();
+            var fence = ExecutionScope.GetManualStopFence();
+            _logger.LogInformation("[人工停止] IPC {Operation}，调用进程={ClientPid}，停止版本={Version}，停止时间={Timestamp}",
+                request.Operation, connection?.ClientProcessId, fence.StopVersion, fence.LastManualStopTimestamp);
             return InstanceIpcEnvelope.Response(request, new { status = "stopped" });
         }
         catch (Exception ex)
@@ -802,6 +805,9 @@ internal sealed class InstanceRequestHandler
     {
         var data = request.Data;
         var flag = data?["coordinatedHoeing"];
+        if (data?["executionRulesJson"] is { } rules && (flag?.ToString() != "v1" || rules.Type != JTokenType.String
+            || !RoomExecutionSettings.TryReadRules(rules.ToString(), "hoeing", out _)))
+            return InstanceIpcEnvelope.Failure(request, "invalid_request", "本轮房间设置或批次身份无效");
         if (flag is null or { Type: JTokenType.Null })
             return data?.Property("hoeingBatchId") != null || data?.Property("hoeingParticipantUids") != null
                 ? InstanceIpcEnvelope.Failure(request, "invalid_request", "协调批次身份必须与 coordinatedHoeing=v1 一起提供") : null;
@@ -928,7 +934,7 @@ internal sealed class InstanceRequestHandler
         string? acceptedRequestFingerprint = null, string? acceptedRequestOperation = null)
     {
         if (executionRequest != null && ExecutionRequestContract.Validate(executionRequest, allowExpiredReplay: acceptedStateContinuation) is { } rejected)
-            throw new ExecutionNotStartedException(jobId, rejected.ErrorCode + ": " + rejected.ErrorMessage);
+            throw new ExecutionNotStartedException(jobId, rejected.ErrorCode + ": " + rejected.ErrorMessage, rejected.ErrorCode ?? "invalid_request");
         if (executionRequest != null && ValidateCoordinatedHoeingRequest(executionRequest) is { } invalidHoeing)
             throw new ExecutionNotStartedException(jobId, invalidHoeing.ErrorMessage!, invalidHoeing.ErrorCode!);
         var purchaseAssignment = PurchaseGroupExecution.Assignment(executionRequest?.Data);
@@ -940,9 +946,9 @@ internal sealed class InstanceRequestHandler
         var stopVersion = ExecutionRequestContract.ReadExpectedStopVersion(executionRequest?.Data)
             ?? ExecutionScope.StopVersionNow;
         if (!PreemptionGate.Authorize(takeoverTicket))
-            throw new ExecutionNotStartedException(jobId, "takeover_conflict: 批次票据无效或需升级助手");
+            throw new ExecutionNotStartedException(jobId, "takeover_conflict: 批次票据无效或需升级助手", "takeover_conflict");
         if (ExecutionScope.HasActive || BetterGenshinImpact.GameTask.Common.TaskControl.TaskSemaphore.CurrentCount == 0)
-            throw new ExecutionNotStartedException(jobId, "task_busy: 原流程尚未退出");
+            throw new ExecutionNotStartedException(jobId, "task_busy: 原流程尚未退出", JobErrorCodes.TaskBusy);
         var completion = new TaskCompletionSource<BetterGenshinImpact.GameTask.TaskRunResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var dispatch = Application.Current!.Dispatcher.InvokeAsync(async () =>
         {
@@ -984,9 +990,9 @@ internal sealed class InstanceRequestHandler
                 if (cancellationToken.IsCancellationRequested)
                     throw new ExecutionNotStartedException(jobId, "启动前已取消");
                 if (stopVersion != ExecutionScope.StopVersionNow) throw new ExecutionNotStartedException(jobId, "启动前已被用户停止");
-                if (ExecutionScope.HasActive) throw new ExecutionNotStartedException(jobId, "task_busy");
+                if (ExecutionScope.HasActive) throw new ExecutionNotStartedException(jobId, "task_busy", JobErrorCodes.TaskBusy);
                 if (executionRequest != null && ExecutionRequestContract.Validate(executionRequest, allowExpiredReplay: acceptedStateContinuation) is { } expired)
-                    throw new ExecutionNotStartedException(jobId, expired.ErrorCode + ": " + expired.ErrorMessage);
+                    throw new ExecutionNotStartedException(jobId, expired.ErrorCode + ": " + expired.ErrorMessage, expired.ErrorCode ?? "invalid_request");
                 var descriptor = new JobDescriptor(string.IsNullOrEmpty(groupName) ? JobKind.OneDragon : JobKind.Group,
                     groupName ?? configName ?? throw new ArgumentException("缺少任务名"),
                     jobId.HasValue && source != JobSource.Resume ? JobSource.Ext : source,
@@ -1019,7 +1025,7 @@ internal sealed class InstanceRequestHandler
                 var prepared = executionRequest == null ? (Snapshot: (TaskConfigurationContract.Snapshot?)null, SingleIndex: (int?)null)
                     : await PrepareExecutionBeforeRootAsync(executionRequest, jobId);
                 if (executionRequest != null && ExecutionRequestContract.Validate(executionRequest, allowExpiredReplay: acceptedStateContinuation) is { } staleBeforeExecution)
-                    throw new ExecutionNotStartedException(jobId, staleBeforeExecution.ErrorCode + ": " + staleBeforeExecution.ErrorMessage);
+                    throw new ExecutionNotStartedException(jobId, staleBeforeExecution.ErrorCode + ": " + staleBeforeExecution.ErrorMessage, staleBeforeExecution.ErrorCode ?? "invalid_request");
                 if (!string.IsNullOrEmpty(groupName))
                 {
                     var path = Path.Combine(BetterGenshinImpact.Core.Config.Global.UserRoot, "ScriptGroup", groupName + ".json");
@@ -1109,7 +1115,10 @@ internal sealed class InstanceRequestHandler
             {
                 if (observe != null) observe(handle, evidence);
                 else if (BgiTaskCoordinator.IsCreated) BgiTaskCoordinator.Instance.RecordHoeingEvidence(handle, evidence);
-            } : null);
+            } : null)
+        {
+            RoomRules = RoomExecutionSettings.ReadRules(request?.Data?["executionRulesJson"]?.ToString(), "hoeing")
+        };
 
     // This configuration read happens before ExecutionScope.Start. A rejection here has
     // exact never-started proof for this job; an untyped failure would leave its exit unconfirmed.
@@ -1503,6 +1512,31 @@ internal sealed class InstanceRequestHandler
             var scriptGroupPath = Path.Combine(BetterGenshinImpact.Core.Config.Global.UserRoot, "ScriptGroup");
             var oneDragonPath = Path.Combine(BetterGenshinImpact.Core.Config.Global.UserRoot, "OneDragon");
 
+            // 房间编辑器仅查询本房显式绑定的组。普通目录请求仍走原逻辑。
+            if (request.Data?["roomGroups"] is JArray bound)
+            {
+                var names = new List<string>();
+                var tasks = new Dictionary<string, List<string>>();
+                foreach (var value in bound)
+                {
+                    var name = value.Type == JTokenType.String ? value.Value<string>() : null;
+                    if (!GroupConfigWriteContract.IsValidGroupName(name))
+                        return InstanceIpcEnvelope.Failure(request, "invalid_group", "绑定组名称无效");
+                    if (tasks.ContainsKey(name!)) continue;
+                    var path = Path.Combine(scriptGroupPath, name + ".json");
+                    if (!File.Exists(path)) continue;
+                    if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+                        return InstanceIpcEnvelope.Failure(request, "invalid_group", "绑定组文件不可用");
+                    var document = JObject.Parse(File.ReadAllText(path));
+                    names.Add(name!);
+                    tasks[name!] = (TaskConfigurationContract.Property(document, "projects") as JArray ?? [])
+                        .OfType<JObject>().Where(item => TaskConfigurationContract.Property(item, "type")?.ToString() == "SoloTask")
+                        .Select(item => TaskConfigurationContract.Property(item, "name")?.ToString() ?? "").ToList();
+                }
+                // 组名是数据而不是协议属性。避免 IPC 的 camelCase 将 G 或首字母大写的实际组名改掉。
+                return InstanceIpcEnvelope.Response(request, new { configGroups = names, configGroupTasks = JObject.FromObject(tasks) });
+            }
+
             // 读取配置组列表
             var configGroupNames = new List<string>();
             var configGroupTasks = new Dictionary<string, List<string>>();
@@ -1615,7 +1649,8 @@ internal sealed class InstanceRequestHandler
             var hotkeys = new List<object>();
             try
             {
-                var hotkeyVm = App.ServiceProvider.GetService<BetterGenshinImpact.ViewModel.Pages.HotKeyPageViewModel>();
+                var hotkeyVm = System.Windows.Application.Current is App
+                    ? App.ServiceProvider.GetService<BetterGenshinImpact.ViewModel.Pages.HotKeyPageViewModel>() : null;
                 if (hotkeyVm != null)
                 {
                     var stack = new Stack<BetterGenshinImpact.Model.HotKeySettingModel>();

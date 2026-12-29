@@ -40,6 +40,7 @@ public partial class MainViewModel
         public string? SourceRoomInstanceId { get; init; }
         public string? TargetRoomInstanceId { get; init; }
         public long? PurchaseClockOriginUtc { get; init; }
+        public long? PurchaseExcludedStopTimestamp { get; init; }
         public int? OnlineRawGeneration { get; init; }
         public long? OnlineIntentTimestamp { get; init; }
         public bool PurchaseStopRequested { get; init; }
@@ -66,6 +67,8 @@ public partial class MainViewModel
         public long Revision { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
         public bool IsArtifactsPurchase { get; init; }
+        // 仅在本次助手进程内比较原批次受理时间，不用历史切房记录覆盖重置。
+        internal bool FromManualHoeing { get; init; }
         public RoomSwitchCompletion Target => Policy.RoomSwitch!;
     }
 
@@ -581,8 +584,41 @@ public partial class MainViewModel
         var intentId = RoomOrchestrationIntentPrefix + batch.BatchId;
         var record = new RoomOrchestrationExecutionRecord(source, batch.BatchId, batch.Generation, intentId,
             batch.Policy, batch.ExecutionEpoch!, batch.StateContinuationStopVersion!.Value, batch.CompletionIntentTimestamp,
-            batch.RoomReleaseBoundaryUtc, batch.ControlContext, identity);
+            batch.RoomReleaseBoundaryUtc, batch.ControlContext, identity)
+        {
+            FromManualHoeing = !batch.RestoredFromRecovery && batch.Start is
+                { Source: "manual", UseCompletionActions: true, QuickCommandKey: "" }
+        };
         return ReserveRoomOrchestrationCompletion(config, owner, record);
+    }
+
+    private string? NewerManualHoeingDirectOnline(int resetGeneration, long resetAt, out string? reason)
+    {
+        reason = null;
+        // 轮询可能早于直接上线。只认正在切房的请求或仍生效的同代上线，不查历史批次。
+        lock (_roomOrchestrationExecutionGate)
+        {
+            var origin = _intentLifecycle.CurrentOrchestrationOrigin;
+            var pending = _pendingRoomOrchestration;
+            var id = pending?.Id ?? origin?.IntentId;
+            if (id == null || !_roomOrchestrationExecutions.TryGetValue(id, out var record) || !record.Target.DirectOnline)
+                return null;
+
+            // 首次写出前短暂失败会撤下本地上线边沿，但仍由同一切房请求持有原编号等待重试。
+            var retry = origin == null && pending?.Id == id && _intentLifecycle.State == OnlineIntentState.Idle
+                && record.PostState == "pending" && HasUnwrittenPurchaseDirectOnline(record);
+            // 同一协调服的独立重置和新批次共用递增代次。再核对受理时点，避免服务重启后代次回退误判。
+            if (pending?.Lifetime.IsCancellationRequested == true || record.OnlineRevoked) reason = "原上线已撤销";
+            else if (!record.FromManualHoeing) reason = "非本次人工一键锄地";
+            else if (record.SwitchState != "switched" || !IsDirectOnlineTargetCurrent(record)) reason = "目标房间身份未确认";
+            else if (record.OnlineGeneration > 0 && !retry && (origin?.IntentId != id || origin.Generation != record.OnlineGeneration))
+                reason = "上线编号已变化";
+            else if (!RoomServerAddress.Same(record.Target.SourceServerUrl, record.Target.TargetServerUrl)) reason = "源房和目标房协调服不同";
+            else if (resetGeneration >= record.Generation) reason = $"重置不早于锄地代次 {record.Generation}";
+            else if (record.IntentTimestamp <= 0 || record.IntentTimestamp > Stopwatch.GetTimestamp()) reason = "原受理时间无效";
+            else if (resetAt >= record.IntentTimestamp) reason = $"重置时间不早于锄地受理时间（{resetAt} ≥ {record.IntentTimestamp}）";
+            return reason == null ? record.BatchId : null;
+        }
     }
 
     private RoomOrchestrationIntent? ReserveRoomOrchestrationCompletion(AssistConfig config, CommandExecutor owner, RoomOrchestrationExecutionRecord record)
@@ -842,9 +878,14 @@ public partial class MainViewModel
                 if (!PurchaseClockComparable(record.PurchaseClockOriginUtc, PurchaseClockOrigin(), record.IntentTimestamp, Stopwatch.GetTimestamp())
                     || record.PurchaseClockOriginUtc == null && record.Epoch.StartTicksUtc < PurchaseClockOrigin())
                     throw new OperationCanceledException("无法在新进程核实原团购指令与停止的先后，未重发", ct);
-                if (fence.PurchaseStopTimestamp >= record.IntentTimestamp)
+                if (!fence.PreviousStopHistoryKnown && fence.LastManualStopTimestamp == null)
+                    throw new BgiNotSentException(BgiNotSentException.ChannelNotReady, "原停止历史尚未确认，保留团购收尾");
+                if (fence.PurchaseStopTimestamp is { } stopped && stopped >= record.IntentTimestamp
+                    && stopped != record.PurchaseExcludedStopTimestamp)
                     throw new OperationCanceledException("原团购收尾已被人工停止，未向新进程重发", ct);
-                var authority = WorkflowStopAuthority.FromExplicitIntent(fence, record.IntentId, record.IntentTimestamp);
+                // 仅排除原团购已核实为不匹配的一条历史停止；不生成新的原始意图时间。
+                var authority = new WorkflowStopAuthorityRecord(fence.Epoch, fence.Version, record.IntentId,
+                    record.IntentTimestamp, fence.Frequency);
                 RequireRoomOrchestrationIntent(intent, ct);
                 if (!UpdateRoomOrchestrationExecution(intent.Id, old => old.SubmitAttempted || old.OnlineRevoked
                     ? old : old with { Epoch = currentEpoch, StopVersion = authority.Version }))
@@ -1913,7 +1954,9 @@ public partial class MainViewModel
             && state.LastGeneration == record.OnlineGeneration && _intentLifecycle.ArmedOnlineGeneration == record.OnlineGeneration
             && GetRoomOrchestrationOnlineOrigin(record.OnlineGeneration)?.IntentId == record.IntentId
             && IsRoomOrchestrationTarget(record, _config, RoomCode)
-            && (!state.RegistrationPending || state.Round != null || state.Waiting != null || state.Completion != null);
+            && (!state.RegistrationPending || state.Round != null || state.Waiting != null || state.Completion != null
+                || state.UnconfirmedRegistrationFallback is { } prior
+                    && (prior == state.LastGeneration || state.MatchesReplacedRegistration(prior)));
 
     private async Task<BgiExternalClient?> VerifyRoomOrchestrationOnlineFenceAsync(RoomOrchestrationExecutionRecord record, CancellationToken ct)
     {
@@ -1930,7 +1973,9 @@ public partial class MainViewModel
                 var intended = record.OnlineIntentTimestamp ?? _purchaseState?.OnlineIntentTimestamp ?? record.IntentTimestamp;
                 if (!PurchaseClockComparable(record.PurchaseClockOriginUtc, PurchaseClockOrigin(), intended, Stopwatch.GetTimestamp())
                     || record.PurchaseClockOriginUtc == null && record.Epoch.StartTicksUtc < PurchaseClockOrigin()) return null;
-                if (!PurchaseIntentSurvivesStop(intended, null, fence))
+                if (!fence.PreviousStopHistoryKnown && fence.LastManualStopTimestamp == null) return null;
+                if (!PurchaseIntentSurvivesStop(intended, null, fence)
+                    && !(record.PurchaseExcludedStopTimestamp is { } excluded && fence.PurchaseStopTimestamp == excluded))
                 {
                     RevokeRoomOrchestrationOnline("换进程期间已人工停止，原团购上线已撤销", onlyId: record.IntentId);
                     return null;

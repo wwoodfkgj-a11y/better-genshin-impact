@@ -37,7 +37,9 @@ internal sealed record CoordinatedRecoverySnapshot
     public string? RecoveryStopSignalName { get; init; }
     public string? Ticket { get; init; }
     public string? SuspendReceipt { get; init; }
+    public BgiEpoch? SuspendReceiptEpoch { get; init; }
     public Dictionary<string, string> ConfigRevisions { get; init; } = new();
+    public Dictionary<string, string> ConfigTaskIdentities { get; init; } = new();
     public bool Prepared { get; init; }
     public bool TakenOver { get; init; }
     public bool Stopped { get; init; }
@@ -48,9 +50,12 @@ internal sealed record CoordinatedRecoverySnapshot
     public bool LocalReleased { get; init; }
     public bool NativeResumeRetryPending { get; init; }
     public long CompletionIntentTimestamp { get; init; }
+    public long? CompletionIntentClockOriginUtc { get; init; }
+    public BgiEpoch? LocalSuccessEpoch { get; init; }
     public string? ManagedRunId { get; init; }
     public PriorityPlanRecoverySnapshot? ManagedPlanSnapshot { get; init; }
     public bool CompletionRecoveryReservationAcquired { get; init; }
+    public BgiEpoch? ManagedCompletionRecoveryEpoch { get; init; }
     public int PolicyAttempt { get; init; }
     public IReadOnlyList<BgiTaskQueueStatus> FailedPolicyAttempts { get; init; } = [];
     public bool PolicyStartAttempted { get; init; }
@@ -80,6 +85,20 @@ internal sealed class CoordinatedRecoveryStore(string directory, string identity
     private string PathFor(string batchId) => Path.Combine(directory,
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity + "\n" + batchId))) + ".json");
 
+    // Distinguish a never-written admission from a record whose original facts are
+    // unavailable (including a settled/stopped record). The latter is not new work.
+    internal bool HasCheckpoint(string batchId)
+    {
+        static bool ExistsOrUnknown(string path)
+        {
+            try { _ = File.GetAttributes(path); return true; }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+        }
+        return ExistsOrUnknown(PathFor(batchId)) || ExistsOrUnknown(PathFor(batchId) + ".previous");
+    }
+
     internal CoordinatedRecoverySnapshot? Load(CoordinatedBatchSnapshot current, string uid,
         Func<int, long, bool?>? ownerAlive = null)
     {
@@ -104,7 +123,7 @@ internal sealed class CoordinatedRecoveryStore(string directory, string identity
         CoordinatedBatchSnapshot current, string uid, Func<int, long, bool?>? ownerAlive)
     {
         if (saved is null || saved.Start is null || saved.Policy is null || saved.ConfigRevisions is null
-            || saved.Start.Bindings is null || saved.Start.ParticipantUids is null
+            || saved.ConfigTaskIdentities is null || saved.Start.Bindings is null || saved.Start.ParticipantUids is null
             || saved.FailedPolicyAttempts is null || saved.Revision < 0 || saved.PolicyAttempt < 0
             || saved.OwnerPid <= 0 || saved.OwnerStartTicks <= 0
             || saved.Progress is { Index: < 0 } or { Attempt: < 0 }

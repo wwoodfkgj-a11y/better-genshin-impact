@@ -77,6 +77,8 @@ public sealed record CoordinatedBatchSnapshot(string BatchId, int Generation, in
     public bool PriorityRecovery { get; init; }
     public bool EarlyHoeingCompletion { get; init; }
     public bool CleanupComplete { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExecutionRulesJson { get; init; }
     // 只在当前执行端的更新响应中返回，不放入房间广播或历史快照。
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? RestartProof { get; init; }
@@ -85,6 +87,7 @@ public sealed record CoordinatedBatchSnapshot(string BatchId, int Generation, in
 public sealed record CoordinatedBatchResetResult
 {
     public string ResetId { get; init; } = "";
+    public bool OnlineAfterReset { get; init; }
     public bool Found { get; init; }
     public string BatchId { get; init; } = "";
     public int Generation { get; init; }
@@ -127,6 +130,7 @@ public sealed class CoordinatedBatchState
     private readonly IReadOnlyDictionary<string, CoordinatedCompletionAction> _confirmedCompletionActions;
     public string BatchId { get; private init; } = Guid.NewGuid().ToString("N");
     internal string RequestLookupKey { get; init; } = "";
+    internal string? ExecutionRulesJson { get; init; }
     private readonly Dictionary<string, int> _restartEligibleItems = new(StringComparer.Ordinal);
 
     internal bool CanIssueRestartProof(string uid, int index, int attempt)
@@ -151,7 +155,7 @@ public sealed class CoordinatedBatchState
             earlyHoeingCompletion: original.EarlyHoeingCompletion)
         {
             RequestLookupKey = requestKey, BatchId = original.BatchId, Index = original.Index,
-            Attempt = original.Attempt, Revision = original.Revision, Phase = "running"
+            Attempt = original.Attempt, Revision = original.Revision, Phase = "running", ExecutionRulesJson = original.ExecutionRulesJson
         };
         foreach (var (uid, member) in batch._members)
         {
@@ -244,11 +248,14 @@ public sealed class CoordinatedBatchState
 
     internal CoordinatedBatchSnapshot? TryReplayRegistration(string uid, string instanceId, DateTime now)
     {
-        if (Phase != "registering" || !_members.TryGetValue(uid, out var member)
-            || member.Stage != "pending" || !MatchesExecutor(uid, instanceId)
-            || now - member.LastRegistrationReplay < TimeSpan.FromSeconds(10))
-            return null;
-
+        if (!_members.TryGetValue(uid, out var member) || !MatchesExecutor(uid, instanceId)
+            || now - member.LastRegistrationReplay < TimeSpan.FromSeconds(10)) return null;
+        var pendingRegistration = Phase == "registering" && member.Stage == "pending";
+        // A same-instance assistant may reconnect while its BGI or disk checkpoint is
+        // temporarily unavailable. Replay the existing batch to that member, including
+        // unacknowledged local completion. A live batch heartbeat needs no extra replay.
+        if (!pendingRegistration && !(PriorityRecovery && member.Stage != "cleaned"
+            && member.Token.Length > 0 && now - member.LastSeen >= TimeSpan.FromSeconds(10))) return null;
         member.LastRegistrationReplay = now;
         return Snapshot();
     }
@@ -271,6 +278,7 @@ public sealed class CoordinatedBatchState
         MissingRegistrationUids = Reason == "registration_timeout"
             ? _members.Where(p => p.Value.Token.Length == 0).Select(p => p.Key).ToArray() : [],
         CleanupComplete = IsTerminal,
+        ExecutionRulesJson = ExecutionRulesJson,
     };
 
     public void Abort(string reason)

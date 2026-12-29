@@ -5,6 +5,7 @@ using Vanara.PInvoke;
 using BetterGenshinImpact.GameTask.AutoArtifactsGroupPurchasing;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
+using BetterGenshinImpact.GameTask.AutoHoeing.Multiplayer;
 using BetterGenshinImpact.GameTask.AutoPathing;
 using BetterGenshinImpact.GameTask.AutoTrackPath;
 using BetterGenshinImpact.Service.Execution;
@@ -824,6 +825,168 @@ public sealed class ArtifactsGroupPurchasingTests : IDisposable
         Assert.Contains("route:智障厅/后执行/001.json:True:False", timeline);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task PlaceholderSkipsHandbookWhenReleaseArrivesBeforeRest(int releaseRead)
+    {
+        var routes = CreateRoutes();
+        var timeline = new List<string>();
+        var readsAfterPositioned = 0;
+        var members = Positioned();
+        var channel = new Channel(new(true, members), timeline)
+        {
+            OnStandingCheckpoint = token => Task.Delay(Timeout.InfiniteTimeSpan, token),
+            OnRead = _ =>
+            {
+                if (!timeline.Contains("Positioned") || ++readsAfterPositioned != releaseRead) return null;
+                return new(true, [members[0] with { ReleaseRequested = true }, members[1], members[2]]);
+            }
+        };
+        var game = new Game(routes, timeline, 2) { LeaveResults = new([false, true]) };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var result = await Runner(Context("x"), routes, channel, game).RunAsync(timeout.Token);
+
+        Assert.Equal(Phase.Completed, result.Phase);
+        Assert.Equal(new[] { "Positioned", "Releasing", "leave", "Recovering", "leave", "Released" }, timeline);
+    }
+
+    [Fact]
+    public async Task PlaceholderCanRestAfterDelayedConfirmationForItsStandingReport()
+    {
+        var routes = CreateRoutes();
+        var timeline = new List<string>();
+        var confirmation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var channel = new Channel(new(true, Positioned()), timeline)
+        {
+            OnStandingCheckpoint = token => confirmation.Task.WaitAsync(token),
+            OnRead = _ =>
+            {
+                if (!timeline.Contains("Positioned") || confirmation.Task.IsCompleted) return null;
+                timeline.Add("standing-confirmed");
+                confirmation.SetResult();
+                return null;
+            }
+        };
+        var game = new Game(routes, timeline, 2) { OnHandbookOpened = () => channel.RequestRelease("x") };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var result = await Runner(Context("x"), routes, channel, game).RunAsync(timeout.Token);
+
+        Assert.Equal(Phase.Completed, result.Phase);
+        Assert.Equal(new[] { "Positioned", "standing-confirmed", "handbook", "Releasing", "leave", "Released" }, timeline);
+    }
+
+    [Fact]
+    public async Task PlaceholderSkipsHostVerificationIfReleaseArrivesDuringSeatObservation()
+    {
+        var routes = CreateRoutes();
+        var timeline = new List<string>();
+        var channel = new Channel(new(true, Positioned()), timeline);
+        var game = new Game(routes, timeline, 2)
+        {
+            OnObserveSeat = () => channel.RequestRelease("x"),
+            VerifyHost = () => { timeline.Add("verify-host"); return true; }
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var result = await Runner(Context("x"), routes, channel, game).RunAsync(timeout.Token);
+
+        Assert.Equal(Phase.Completed, result.Phase);
+        Assert.Equal(new[] { "Releasing", "leave", "Released" }, timeline);
+    }
+
+    [Theory]
+    [InlineData(false, true, 2, true, false)]
+    [InlineData(true, false, 2, true, false)]
+    [InlineData(true, true, 1, true, false)]
+    [InlineData(true, true, 2, false, false)]
+    [InlineData(true, true, 2, true, true)]
+    public async Task PurchaseMenuInputRequiresStableFreshHudAndPermissionAtSendTime(bool firstHud, bool secondHud,
+        long secondFrame, bool allowed, bool expected)
+    {
+        var frames = new Queue<(bool MainUi, long? FrameIdentity)>([(firstHud, 1), (secondHud, secondFrame)]);
+        var presses = 0;
+        var result = await AutoPartyTask.TrySendPurchaseMenuActionAsync(frames.Dequeue, () => presses++,
+            (milliseconds, _) => { Assert.Equal(500, milliseconds); return Task.CompletedTask; },
+            CancellationToken.None, () => Task.FromResult(allowed));
+        Assert.Equal(expected, result);
+        Assert.Equal(expected ? 1 : 0, presses);
+    }
+
+    [Fact]
+    public async Task ReleaseDuringHostVerificationCancelsItBeforeLeaving()
+    {
+        var routes = CreateRoutes();
+        var timeline = new List<string>();
+        var channel = new Channel(new(true, Positioned()), timeline);
+        var game = new Game(routes, timeline, 2)
+        {
+            VerifyHostOperation = async token =>
+            {
+                timeline.Add("verify-start");
+                channel.RequestRelease("x");
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+                finally { timeline.Add("verify-ended"); }
+                return true;
+            }
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var result = await Runner(Context("x"), routes, channel, game).RunAsync(timeout.Token);
+        Assert.Equal(Phase.Completed, result.Phase);
+        Assert.Equal(new[] { "verify-start", "verify-ended", "Releasing", "leave", "Released" }, timeline);
+    }
+
+    [Fact]
+    public async Task LateStandingConfirmationKeepsTheHudOpenUntilRelease()
+    {
+        var routes = CreateRoutes();
+        var timeline = new List<string>();
+        var confirmed = false;
+        var readsAfterConfirmation = 0;
+        var members = Positioned();
+        var channel = new Channel(new(true, members), timeline)
+        {
+            OnStandingCheckpoint = async token => { await Task.Delay(4_000, token); confirmed = true; },
+            OnRead = _ => confirmed && ++readsAfterConfirmation >= 2
+                ? new(true, [members[0] with { ReleaseRequested = true }, members[1], members[2]]) : null
+        };
+        var game = new Game(routes, timeline, 2);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var result = await Runner(Context("x"), routes, channel, game).RunAsync(timeout.Token);
+        Assert.Equal(Phase.Completed, result.Phase);
+        Assert.Equal(new[] { "Positioned", "Releasing", "leave", "Released" }, timeline);
+    }
+
+    [Fact]
+    public async Task ReleaseDuringHandbookPreparationPreventsTheActualKeyPress()
+    {
+        var routes = CreateRoutes();
+        var timeline = new List<string>();
+        var channel = new Channel(new(true, Positioned()), timeline);
+        var game = new Game(routes, timeline, 2) { BeforeHandbook = () => channel.RequestRelease("x") };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var result = await Runner(Context("x"), routes, channel, game).RunAsync(timeout.Token);
+        Assert.Equal(Phase.Completed, result.Phase);
+        Assert.Equal(new[] { "Positioned", "Releasing", "leave", "Released" }, timeline);
+    }
+
+    [Fact]
+    public async Task ReleaseWhileOpeningHandbookNeverReopensItDuringExitRetries()
+    {
+        var routes = CreateRoutes();
+        var timeline = new List<string>();
+        var channel = new Channel(new(true, Positioned()), timeline);
+        var game = new Game(routes, timeline, 2)
+        {
+            OnHandbookOpened = () => channel.RequestRelease("x"),
+            LeaveResults = new([false, true])
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var result = await Runner(Context("x"), routes, channel, game).RunAsync(timeout.Token);
+
+        Assert.Equal(Phase.Completed, result.Phase);
+        Assert.Equal(new[] { "Positioned", "handbook", "Releasing", "leave", "Recovering", "leave", "Released" }, timeline);
+    }
+
     [Fact]
     public async Task PlaceholderWaitsOnUnknownPositionAndKeepsConfirmedDriftUntilRepositioned()
     {
@@ -1216,6 +1379,15 @@ public sealed class ArtifactsGroupPurchasingTests : IDisposable
     }
 
     [Theory]
+    [InlineData(Phase.Completed, false)]
+    [InlineData(Phase.Partial, false)]
+    [InlineData(Phase.Failed, true)]
+    public void PartialNativeResultDoesNotAbortCompletionChain(Phase phase, bool abort)
+    {
+        Assert.Equal(abort, AutoArtifactsGroupPurchasingTask.ShouldAbortAfterTerminalReport(phase));
+    }
+
+    [Theory]
     [InlineData(false, true, Phase.Recovering)]
     [InlineData(false, false, Phase.Failed)]
     [InlineData(true, true, Phase.Cancelled)]
@@ -1437,7 +1609,15 @@ public sealed class ArtifactsGroupPurchasingTests : IDisposable
         public ArtifactsGroupPurchasingSnapshot Snapshot { get; private set; } = initial;
         public Action<ArtifactsGroupPurchasingReport>? OnReport { get; set; }
         public Func<int, ArtifactsGroupPurchasingSnapshot?>? OnRead { get; init; }
+        public Func<CancellationToken, Task>? OnStandingCheckpoint { get; init; }
         public int? UnknownReadNumber { get; init; }
+
+        public async Task<bool> CheckpointAsync(ArtifactsGroupPurchasingContext context, ArtifactsGroupPurchasingReport report, CancellationToken ct)
+        {
+            await ReportAsync(context, report, ct);
+            if (report.Phase == Phase.Positioned && OnStandingCheckpoint is { } standing) await standing(ct);
+            return true;
+        }
         private int _reads;
         public Task<ArtifactsGroupPurchasingSnapshot?> ReadAsync(ArtifactsGroupPurchasingContext context, CancellationToken ct)
         {
@@ -1494,6 +1674,8 @@ public sealed class ArtifactsGroupPurchasingTests : IDisposable
         public Func<CancellationToken, Task<bool>>? JoinOperation { get; init; }
         public Func<CancellationToken, Task<ArtifactsGroupPurchasingRouteResult>>? RouteOperation { get; init; }
         public Func<bool?>? VerifyHost { get; init; }
+        public Func<CancellationToken, Task<bool?>>? VerifyHostOperation { get; init; }
+        public Action? BeforeHandbook { get; init; }
         public Queue<bool> LeaveResults { get; init; } = new();
         public Queue<int?> HostPlayerCounts { get; init; } = new();
         public Func<string, bool, bool, ArtifactsGroupPurchasingRouteResult>? Execute { get; init; }
@@ -1533,15 +1715,18 @@ public sealed class ArtifactsGroupPurchasingTests : IDisposable
             if (joined) _seat = 2;
             return joined;
         }
-        public Task<bool?> VerifyHostAsync(CancellationToken ct) => Task.FromResult<bool?>(VerifyHost == null ? true : VerifyHost());
+        public Task<bool?> VerifyHostAsync(CancellationToken ct) => VerifyHostOperation?.Invoke(ct)
+            ?? Task.FromResult<bool?>(VerifyHost == null ? true : VerifyHost());
         public Task<bool?> IsAtAsync(ArtifactsGroupPurchasingPoint point, CancellationToken ct)
             => Task.FromResult(Positions.TryDequeue(out var result) ? result : true);
-        public Task<bool> OpenHandbookForRestAsync(CancellationToken ct)
+        public async Task<bool> OpenHandbookForRestAsync(Func<Task<bool>> canOpen, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            BeforeHandbook?.Invoke();
+            if (!await canOpen()) return false;
             timeline.Add("handbook");
             OnHandbookOpened?.Invoke();
-            return Task.FromResult(HandbookOpens);
+            return HandbookOpens;
         }
         public Task<ArtifactsGroupPurchasingRewards> ReadRewardsAsync(CancellationToken ct)
         {

@@ -536,11 +536,12 @@ public class Avatar
     /// <param name="tryTimes"></param>
     /// <param name="needLog"></param>
     /// <returns></returns>
-    public bool TrySwitch2(int tryTimes = 4, bool needLog = true)
+    public bool TrySwitch2(int tryTimes = 4, bool needLog = true, CancellationToken? actionToken = null)
     {
         var context = new AvatarActiveCheckContext();
         for (var i = 0; i < tryTimes; i++)
         {
+            actionToken?.ThrowIfCancellationRequested();
             if (Ct is { IsCancellationRequested: true })
             {
                 return false;
@@ -552,8 +553,10 @@ public class Avatar
             var resultRa = region.Find(AutoFightAssets.Get(region).ConfirmRa);
             if (resultRa.IsExist())
             {
+                actionToken?.ThrowIfCancellationRequested();
                 Logger.LogError("复活窗口出现，尝试点击确认");
                 resultRa.Click();
+                actionToken?.ThrowIfCancellationRequested();
                 resultRa.ClickTo(-100,0);
                 return false;
             }
@@ -569,13 +572,13 @@ public class Avatar
                 return true;
             }
 
-            SimulateSwitchAction(Index);
-            
-            Offset60Fix(i);
+            SimulateSwitchAction(Index, actionToken);
 
-            Sleep(240, Ct);
+            Offset60Fix(i, actionToken);
+
+            Sleep(240, actionToken ?? Ct);
         }
-        
+
         Logger.LogWarning("切换角色失败:{Name}", Name);
 
         return false;
@@ -1210,8 +1213,7 @@ public class Avatar
                 else
                 {
                     ManualSkillCd = -1;
-                    var cdRounded = Math.Round(DateTime.UtcNow.Subtract(LastSkillTime).TotalSeconds, 2);
-                    Logger.LogInformation("{Name} 元素战技，技能cd:{Cd} 秒", Name, cdRounded > 0 && cdRounded <= 16 ? cdRounded : "未更新");
+                    Logger.LogInformation("{Name} 元素战技，未更新施放时间，按原记录估算剩余 CD {Cd:F2} 秒", Name, Math.Round(GetSkillCdSeconds(), 2));
                 }
                 Sleep(150, Ct);
             }
@@ -1845,6 +1847,15 @@ public class Avatar
     {
         OcrSkillCd = default;
         LastSkillTime = default;
+    }
+
+    /// <summary>接力赶路已确认当前角色和截图归属后写回读数，不重新截图/OCR；使用截图时间而非识别完成时间。</summary>
+    internal void RecordObservedRelayCooldown(double cd, DateTime observedAt)
+    {
+        if (!double.IsFinite(cd) || cd < 0 || cd > Math.Max(CombatAvatar.SkillCd, CombatAvatar.SkillHoldCd) + 0.5 ||
+            observedAt < LastSkillTime) return;
+        OcrSkillCd = observedAt.AddSeconds(cd);
+        ESkillCdTracker.RecordObservation(Name, cd, observedAt);
     }
 
     /// <summary>重新 OCR 当前 E 技能冷却并更新记录（兼容旧调用方）。</summary>

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -15,6 +16,27 @@ internal static class RemoteGameForeground
     private static readonly Guid ShellWindowsClass = new("9BA05972-F6A8-11CF-A442-00A0C90A8F39");
     private const int DesktopWindowClass = 8;
     private const int NeedDispatch = 1;
+    private const uint PeekMessageNoRemove = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowMessage
+    {
+        public nint Window;
+        public uint Message;
+        public nuint WParam;
+        public nint LParam;
+        public uint Time;
+        public int X;
+        public int Y;
+        public uint Private;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool PeekMessageW(out WindowMessage message, nint window, uint minimum, uint maximum,
+        uint remove);
 
     internal enum ShellLaunch { NotDispatched, Dispatched, OutcomeUnknown }
 
@@ -80,17 +102,80 @@ internal static class RemoteGameForeground
         verifyOwnership();
         if (!IsBoundWindow(window)) return;
         var target = window.Handle;
-        if (window.IsMinimized)
-        {
-            _ = User32.ShowWindowAsync(target, ShowWindowCommand.SW_RESTORE);
-            return;
-        }
+        if (window.IsForeground && !window.IsMinimized) return;
+        if (User32.IsHungAppWindow(target)) return;
 
         var previous = (nint)User32.GetForegroundWindow();
-        if (previous == target || User32.IsHungAppWindow(target)) return;
-        var requested = User32.SetForegroundWindow(target);
-        logger.LogDebug("[远程冷启动焦点] 窗口激活：目标={Target} 前台前={Before} 前台后={After} 返回={Requested}",
-            target, previous, (nint)User32.GetForegroundWindow(), requested);
+        var requested = TryActivateWindow(target, out var after, window.ProcessId);
+        logger.LogDebug("[远程冷启动焦点] 窗口激活：目标={Target} 目标PID={TargetPid} 前台前={Before} 前台后={After} 返回={Requested} 已确认={Confirmed}",
+            target, window.ProcessId, DescribeWindow(previous), DescribeWindow(after), requested, IsForegroundProcess(after, window.ProcessId));
+    }
+
+    /// <summary>
+    /// 从当前调用线程发起目标窗口激活，并以最终前台所属进程作为成功条件。
+    /// Windows 的 SetForegroundWindow 返回 true 只表示请求被接受，不能代表前台已经切换。
+    /// </summary>
+    internal static bool TryActivateWindow(nint target, out nint after, int expectedProcessId = 0)
+    {
+        after = (nint)User32.GetForegroundWindow();
+        if (target == 0 || !User32.IsWindow(target)) return false;
+        var targetThread = User32.GetWindowThreadProcessId(target, out var targetPid);
+        if (targetThread == 0 || expectedProcessId > 0 && targetPid != (uint)expectedProcessId) return false;
+        expectedProcessId = expectedProcessId > 0 ? expectedProcessId : (int)targetPid;
+        // 最小化还原不依赖当前是否存在前台线程。还原后重新读取前台，避免使用旧输入队列。
+        if (User32.IsIconic(target))
+        {
+            _ = User32.ShowWindow(target, ShowWindowCommand.SW_RESTORE);
+            after = (nint)User32.GetForegroundWindow();
+        }
+        if (IsForegroundProcess(after, expectedProcessId)) return !User32.IsIconic(target);
+
+        // 焦点恢复通常由后台任务线程触发。Windows 只允许前台线程或与前台线程
+        // 共享输入队列的线程可靠地调用 SetForegroundWindow。之前错误地把
+        // "前台线程" 和 "游戏线程" 互相绑定，实际调用激活的 BGI 线程仍不具备
+        // 前台权限，导致 GameViewer 等任意前台程序占用焦点时长期切不回来。
+        // 让当前线程接入当前前台线程，调用完成后立即解除，避免长期改变输入队列。
+        var foregroundThread = User32.GetWindowThreadProcessId(after, out _);
+        var currentThread = GetCurrentThreadId();
+        if (currentThread == 0) return false;
+        _ = PeekMessageW(out _, 0, 0, 0, PeekMessageNoRemove);
+        // 前台暂为空时也可直接请求激活，随后以实际前台确认结果。
+        var attached = foregroundThread != 0 && currentThread != foregroundThread
+            && User32.AttachThreadInput(currentThread, foregroundThread, true);
+        try
+        {
+            if (User32.GetForegroundWindow() != after) return false;
+            if (User32.IsIconic(target)) User32.ShowWindow(target, ShowWindowCommand.SW_RESTORE);
+            _ = User32.BringWindowToTop(target);
+            _ = User32.SetForegroundWindow(target);
+            after = (nint)User32.GetForegroundWindow();
+            return !User32.IsIconic(target) && IsForegroundProcess(after, expectedProcessId);
+        }
+        finally
+        {
+            if (attached) _ = User32.AttachThreadInput(currentThread, foregroundThread, false);
+        }
+    }
+
+    internal static bool IsForegroundProcess(nint foreground, int expectedProcessId)
+    {
+        if (foreground == 0 || expectedProcessId <= 0
+            || User32.GetWindowThreadProcessId(foreground, out var foregroundPid) == 0) return false;
+        return foregroundPid == (uint)expectedProcessId;
+    }
+
+    private static string DescribeWindow(nint handle)
+    {
+        if (handle == 0 || User32.GetWindowThreadProcessId(handle, out var pid) == 0) return $"{handle}(pid=0)";
+        try
+        {
+            using var process = Process.GetProcessById((int)pid);
+            return $"{handle}(pid={pid},name={process.ProcessName})";
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return $"{handle}(pid={pid},name=unknown)";
+        }
     }
 
     private static bool TryGetIdleShell(HWND foreground, out uint shellPid)

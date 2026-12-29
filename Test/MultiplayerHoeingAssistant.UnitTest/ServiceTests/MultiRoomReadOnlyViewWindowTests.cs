@@ -45,7 +45,7 @@ public sealed class MultiRoomReadOnlyViewWindowTests
             => Task.FromResult<CoordinatedBatchSnapshot?>(null);
         public Task<CoordinatedBatchResetResult?> ResetCoordinatedBatchAsync(
             string resetId, IReadOnlyList<string> requestedTargets,
-            int? expectedGeneration = null, string? expectedBatchId = null, CancellationToken ct = default)
+            int? expectedGeneration = null, string? expectedBatchId = null, CancellationToken ct = default, bool onlineAfterReset = false)
             => Task.FromResult<CoordinatedBatchResetResult?>(null);
         public void SetPlayers(params ControlRoomPlayer[] players)
         {
@@ -286,6 +286,35 @@ public sealed class MultiRoomReadOnlyViewWindowTests
                         Assert.True(otherStopBtn.IsEnabled);
                         Assert.True(otherStartBgiBtn.IsEnabled);
                         Assert.True(otherGearBtn.IsEnabled);
+                        var otherMember = Assert.IsType<MemberViewModel>(otherGearBtn.CommandParameter);
+                        otherMember.ConfigGroups = ["乙房配置"];
+                        Exception? gearFailure = null;
+                        void CheckDialog<T>(Action<T> check) where T : Window
+                        {
+                            app.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+                            {
+                                var dialog = app.Windows.OfType<Window>().FirstOrDefault(w => w.IsVisible && w != window);
+                                try { check(Assert.IsType<T>(dialog)); }
+                                catch (Exception ex) { gearFailure = ex; }
+                                finally { if (dialog?.IsVisible == true) dialog.Close(); }
+                            }));
+                        }
+                        CheckDialog<MemberSettingsWindow>(chooser =>
+                        {
+                            Assert.Contains(FindVisualChildren<TextBlock>(chooser), t => t.Text == "所属房间：1234");
+                            var buttons = FindVisualChildren<Button>(chooser).ToArray();
+                            Assert.False(Assert.Single(buttons, b => Equals(b.Content, "房间执行设置")).IsEnabled);
+                            Assert.Contains(FindVisualChildren<TextBlock>(chooser), t => t.Text.Contains("连接此房间的执行端"));
+                            CheckDialog<RemoteConfigGroupSelectWindow>(picker =>
+                            {
+                                Assert.Equal("远程编辑 - 一时兴起", picker.Title);
+                                Assert.Equal("乙房配置", picker.SelectedGroup);
+                            });
+                            Assert.Single(buttons, b => Equals(b.Content, "远程编辑配置组")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        });
+                        otherGearBtn.Command.Execute(otherMember);
+                        if (gearFailure != null) throw gearFailure;
+                        Assert.Equal(activeRoom.Id, vm.ActiveRoomProfile?.Id);
 
                         // 4. 点「所有房间」切回全房间视图
                         allRoomsBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -613,6 +642,26 @@ public sealed class MultiRoomReadOnlyViewWindowTests
                         Assert.False(returnedPreview.IsShowingRoomOrchestration);
                         Assert.Equal(secondRoom.Id, returnedPreview.ViewedRoomProfileId);
                         popup.IsOpen = false;
+
+                        // 团购快捷按钮沿用此前的入口与在线限制，并明确区分离线外观。
+                        vm.SelectViewedRoom(activeRoom.Id, persist: false);
+                        var purchaseConfig = vm.Config!;
+                        purchaseConfig.ActiveRoomProfile!.TeamUids = ["100000001", "100000002", "100000005", "100000006", "100000007"];
+                        purchaseConfig.TeamUids = [.. purchaseConfig.ActiveRoomProfile.TeamUids];
+                        var purchaseSettings = new Mistletoe.Shared.PurchaseRoomSettings(["100000005", "100000006", "100000007"]);
+                        typeof(MainViewModel).GetMethod("ApplyPurchaseRoom", roomFlags)!.Invoke(vm, [true, purchaseSettings, null]);
+                        (typeof(MainViewModel).GetField("_purchaseTimer", roomFlags)!.GetValue(vm) as Timer)?.Dispose();
+                        window.UpdateLayout();
+                        var purchaseShortcuts = (ItemsControl)window.FindName("PurchaseMainShortcutsControl");
+                        Assert.Equal(Visibility.Collapsed, quickCommands.Visibility);
+                        Assert.True(purchaseShortcuts.IsVisible);
+                        var purchaseButtons = FindVisualChildren<Button>(purchaseShortcuts).ToArray();
+                        Assert.Equal(2, purchaseButtons.Length);
+                        var onlineShortcut = purchaseButtons.Single(b => Equals(b.CommandParameter, "100000001"));
+                        var offlineShortcut = purchaseButtons.Single(b => Equals(b.CommandParameter, "100000002"));
+                        Assert.Equal(1, onlineShortcut.Opacity);
+                        Assert.Equal(0.45, offlineShortcut.Opacity);
+                        Assert.False(offlineShortcut.IsEnabled);
                         done.SetResult();
                     }
                     catch (Exception ex) { done.SetException(ex); }
